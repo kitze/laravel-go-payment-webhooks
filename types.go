@@ -87,28 +87,60 @@ func (k EventKind) IsSubscriptionKind() bool {
 // NormalizedEvent is the unified canonical representation of a webhook from
 // Polar, Stripe, LemonSqueezy, Paddle Classic, or Paddle Billing.
 type NormalizedEvent struct {
-	Provider          Provider       `json:"provider"`
-	EventID           string         `json:"event_id"`
-	EventType         string         `json:"event_type"`
-	Kind              EventKind      `json:"kind"`
-	OrderID           string         `json:"order_id,omitempty"`
-	SubscriptionID    string         `json:"subscription_id,omitempty"`
-	CustomerID        string         `json:"customer_id,omitempty"`
-	CustomerEmail     string         `json:"customer_email,omitempty"`
-	ProductID         string         `json:"product_id,omitempty"`
-	AmountCents       int64          `json:"amount_cents"`
-	RefundedCents     int64          `json:"refunded_cents,omitempty"`
-	Currency          string         `json:"currency,omitempty"`
-	Status            string         `json:"status,omitempty"`
-	IsRecurring       bool           `json:"is_recurring,omitempty"`
-	CancelAtPeriodEnd bool           `json:"cancel_at_period_end,omitempty"`
-	CurrentPeriodEnd  *time.Time     `json:"current_period_end,omitempty"`
-	EndsAt            *time.Time     `json:"ends_at,omitempty"`
-	OccurredAt        time.Time      `json:"occurred_at"`
-	ModifiedAt        *time.Time     `json:"modified_at,omitempty"`
-	PaymentRefs       []string       `json:"payment_refs,omitempty"`
-	Metadata          map[string]any `json:"metadata,omitempty"`
-	RawPayload        []byte         `json:"raw_payload,omitempty"`
+	Provider               Provider       `json:"provider"`
+	EventID                string         `json:"event_id"`
+	EventType              string         `json:"event_type"`
+	Kind                   EventKind      `json:"kind"`
+	OrderID                string         `json:"order_id,omitempty"`
+	SubscriptionID         string         `json:"subscription_id,omitempty"`
+	CustomerID             string         `json:"customer_id,omitempty"`
+	CustomerEmail          string         `json:"customer_email,omitempty"`
+	ProductID              string         `json:"product_id,omitempty"`
+	AmountCents            int64          `json:"amount_cents"`
+	RefundedCents          int64          `json:"refunded_cents,omitempty"`
+	RefundID               string         `json:"refund_id,omitempty"`
+	RefundAmountCumulative bool           `json:"refund_amount_cumulative,omitempty"`
+	SettlementKey          string         `json:"settlement_key,omitempty"`
+	Currency               string         `json:"currency,omitempty"`
+	Status                 string         `json:"status,omitempty"`
+	IsRecurring            bool           `json:"is_recurring,omitempty"`
+	CancelAtPeriodEnd      bool           `json:"cancel_at_period_end,omitempty"`
+	CurrentPeriodEnd       *time.Time     `json:"current_period_end,omitempty"`
+	EndsAt                 *time.Time     `json:"ends_at,omitempty"`
+	OccurredAt             time.Time      `json:"occurred_at"`
+	ModifiedAt             *time.Time     `json:"modified_at,omitempty"`
+	PaymentRefs            []string       `json:"payment_refs,omitempty"`
+	Metadata               map[string]any `json:"metadata,omitempty"`
+	RawPayload             []byte         `json:"raw_payload,omitempty"`
+}
+
+func cloneNormalizedEvent(in *NormalizedEvent) *NormalizedEvent {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.CurrentPeriodEnd = cloneTimePtr(in.CurrentPeriodEnd)
+	out.EndsAt = cloneTimePtr(in.EndsAt)
+	out.ModifiedAt = cloneTimePtr(in.ModifiedAt)
+	if len(in.PaymentRefs) > 0 {
+		out.PaymentRefs = append([]string(nil), in.PaymentRefs...)
+	}
+	if in.Metadata != nil {
+		out.Metadata = make(map[string]any, len(in.Metadata))
+		for k, v := range in.Metadata {
+			out.Metadata[k] = v
+		}
+	}
+	out.RawPayload = cloneBytes(in.RawPayload)
+	return &out
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
 }
 
 // EffectiveTimestamp returns ModifiedAt when present, otherwise OccurredAt.
@@ -142,6 +174,10 @@ const (
 	EventStatusFailed     EventStatus = "failed"
 )
 
+// DefaultProcessingLease is the default lease duration for in-flight webhook claims.
+// If a worker crashes without finalizing an event, another worker may reclaim it once expired.
+const DefaultProcessingLease = 5 * time.Minute
+
 // WebhookEventLog records an incoming webhook delivery for idempotency and auditability.
 type WebhookEventLog struct {
 	ID             string      `json:"id"`
@@ -156,6 +192,8 @@ type WebhookEventLog struct {
 	RawPayload     []byte      `json:"raw_payload,omitempty"`
 	Error          string      `json:"error,omitempty"`
 	Attempts       int         `json:"attempts"`
+	LeaseToken     string      `json:"lease_token,omitempty"`
+	LeaseExpiresAt *time.Time  `json:"lease_expires_at,omitempty"`
 	CreatedAt      time.Time   `json:"created_at"`
 	UpdatedAt      time.Time   `json:"updated_at"`
 	ProcessedAt    *time.Time  `json:"processed_at,omitempty"`
@@ -167,13 +205,16 @@ type AcquireResult struct {
 	Duplicate  bool
 	InProgress bool
 	Collision  bool
+	LeaseToken string
 	Existing   *WebhookEventLog
 }
 
 // PartialRefundRecord tracks one partial refund event applied to an order.
 type PartialRefundRecord struct {
 	EventID    string    `json:"event_id"`
+	RefundID   string    `json:"refund_id,omitempty"`
 	Amount     int64     `json:"amount"`
+	Cumulative bool      `json:"cumulative,omitempty"`
 	Currency   string    `json:"currency,omitempty"`
 	Reason     string    `json:"reason,omitempty"`
 	OccurredAt time.Time `json:"occurred_at"`
@@ -187,7 +228,9 @@ type RefundTombstone struct {
 	OrderID       string                `json:"order_id"`
 	Refs          []string              `json:"refs,omitempty"`
 	EventID       string                `json:"event_id,omitempty"`
+	RefundID      string                `json:"refund_id,omitempty"`
 	Full          bool                  `json:"full"`
+	Cumulative    bool                  `json:"cumulative,omitempty"`
 	RefundedCents int64                 `json:"refunded_cents"`
 	TotalCents    int64                 `json:"total_cents,omitempty"`
 	Currency      string                `json:"currency,omitempty"`
@@ -230,6 +273,37 @@ type EventLogStore interface {
 	SaveSubscriptionState(ctx context.Context, provider Provider, subscriptionID string, record SubscriptionRecord) error
 }
 
+// LeaseEventLogStore is an optional extension of EventLogStore that enforces
+// attempt-specific lease ownership tokens when finalizing in-flight webhook events.
+type LeaseEventLogStore interface {
+	EventLogStore
+	MarkProcessedWithLease(ctx context.Context, provider Provider, eventID, leaseToken string) error
+	MarkFailedWithLease(ctx context.Context, provider Provider, eventID, leaseToken string, cause error) error
+}
+
+// AtomicSubscriptionStore is an optional extension of EventLogStore that executes
+// subscription state read, transition evaluation, and persistence atomically under
+// store-level concurrency control (e.g. PostgreSQL advisory lock).
+type AtomicSubscriptionStore interface {
+	EventLogStore
+	TransitionSubscriptionState(
+		ctx context.Context,
+		provider Provider,
+		subscriptionID string,
+		tr SubscriptionTransition,
+		policy StateMachinePolicy,
+	) (prev *SubscriptionRecord, next SubscriptionRecord, applied bool, reason string, err error)
+}
+
+// SettlementDedupStore is an optional extension of EventLogStore that deduplicates
+// checkout payment settlements across distinct provider webhook event IDs
+// (e.g. Stripe checkout.session.completed vs checkout.session.async_payment_succeeded).
+type SettlementDedupStore interface {
+	EventLogStore
+	IsSettled(ctx context.Context, provider Provider, settlementKey string) (bool, error)
+	MarkSettled(ctx context.Context, provider Provider, settlementKey, eventID string) error
+}
+
 // Sentinel errors returned across normalization, verification, storage, and processing.
 var (
 	ErrUnsupportedProvider = errors.New("paymentwebhooks: unsupported payment provider")
@@ -237,6 +311,9 @@ var (
 	ErrMissingEventID      = errors.New("paymentwebhooks: missing webhook event ID")
 	ErrEventCollision      = errors.New("paymentwebhooks: webhook event ID collision with different event type or payload")
 	ErrEventInProgress     = errors.New("paymentwebhooks: webhook event is currently being processed")
+	ErrEventNotFound       = errors.New("paymentwebhooks: webhook event log not found")
+	ErrLeaseLost           = errors.New("paymentwebhooks: webhook processing lease lost")
+	ErrReentrantEntityLock = errors.New("paymentwebhooks: reentrant processing on already-locked entity")
 	ErrVerificationFailed  = errors.New("paymentwebhooks: webhook signature verification failed")
 	ErrWebhookDisabled     = errors.New("paymentwebhooks: webhook processing is disabled")
 )

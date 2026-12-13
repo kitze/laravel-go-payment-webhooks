@@ -116,6 +116,17 @@ func (r SubscriptionRecord) EffectiveTime() time.Time {
 	return r.ChangedAt.UTC()
 }
 
+func cloneSubscriptionRecord(in *SubscriptionRecord) *SubscriptionRecord {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	cp.ModifiedAt = cloneTimePtr(in.ModifiedAt)
+	cp.CurrentPeriodEnd = cloneTimePtr(in.CurrentPeriodEnd)
+	cp.EndsAt = cloneTimePtr(in.EndsAt)
+	return &cp
+}
+
 // SubscriptionTransition describes an incoming candidate subscription transition.
 type SubscriptionTransition struct {
 	TargetState      SubscriptionState
@@ -158,11 +169,17 @@ func TransitionFromEvent(ev *NormalizedEvent) *SubscriptionTransition {
 		if parsed, ok := ParseSubscriptionState(ev.Status); ok {
 			target = parsed
 		} else {
-			target = StateActive
+			switch strings.ToLower(strings.TrimSpace(ev.Status)) {
+			case "", "paid", "completed", "no_payment_required":
+				target = StateActive
+			default:
+				// Do not silently fabricate StateActive for unrecognized provider statuses.
+				return nil
+			}
 		}
 	case KindRenewal:
 		// Successful renewal transitions past_due/trialing/incomplete back to active
-		// and advances CurrentPeriodEnd.
+		// and advances CurrentPeriodEnd (while preserving paused/cancel_scheduled).
 		target = StateActive
 	case KindSubscriptionUpdated:
 		if ev.CancelAtPeriodEnd {
@@ -170,7 +187,8 @@ func TransitionFromEvent(ev *NormalizedEvent) *SubscriptionTransition {
 		} else if parsed, ok := ParseSubscriptionState(ev.Status); ok {
 			target = parsed
 		} else {
-			target = StateActive
+			// Preserve existing subscription state when status is missing or unrecognized.
+			return nil
 		}
 	case KindSubscriptionCancelScheduled:
 		target = StateCancelScheduled
@@ -194,21 +212,18 @@ func TransitionFromEvent(ev *NormalizedEvent) *SubscriptionTransition {
 		TargetState:      target,
 		Kind:             ev.Kind,
 		OccurredAt:       ev.OccurredAt.UTC(),
-		ModifiedAt:       ev.ModifiedAt,
+		ModifiedAt:       cloneTimePtr(ev.ModifiedAt),
 		EventID:          ev.EventID,
 		EventType:        ev.EventType,
-		CurrentPeriodEnd: ev.CurrentPeriodEnd,
-		EndsAt:           ev.EndsAt,
+		CurrentPeriodEnd: cloneTimePtr(ev.CurrentPeriodEnd),
+		EndsAt:           cloneTimePtr(ev.EndsAt),
 	}
 }
 
 // CompareCursors compares two subscription state records by effective timestamp,
-// state precedence rank, OccurredAt, and EventID.
+// state precedence rank, ChangedAt, and EventID.
 // Returns >0 if left is newer/higher precedence than right, <0 if older, 0 if equal.
 func CompareCursors(left, right SubscriptionRecord) int {
-	if right.LegacyBaseline && left.Restriction > right.Restriction {
-		return 1
-	}
 	leftAt := left.EffectiveTime()
 	rightAt := right.EffectiveTime()
 	if !leftAt.Equal(rightAt) {
@@ -256,13 +271,13 @@ func ApplySubscriptionTransition(
 	candidate := SubscriptionRecord{
 		State:            tr.TargetState,
 		ChangedAt:        tr.OccurredAt.UTC(),
-		ModifiedAt:       tr.ModifiedAt,
+		ModifiedAt:       cloneTimePtr(tr.ModifiedAt),
 		EventID:          tr.EventID,
 		EventType:        tr.EventType,
 		Rank:             incomingRank,
 		Restriction:      incomingRestriction,
-		CurrentPeriodEnd: tr.CurrentPeriodEnd,
-		EndsAt:           tr.EndsAt,
+		CurrentPeriodEnd: cloneTimePtr(tr.CurrentPeriodEnd),
+		EndsAt:           cloneTimePtr(tr.EndsAt),
 	}
 
 	if current == nil {
@@ -272,49 +287,56 @@ func ApplySubscriptionTransition(
 		return candidate, true, "initialized"
 	}
 
-	candidate.Provider = current.Provider
-	candidate.SubscriptionID = current.SubscriptionID
+	curCopy := *cloneSubscriptionRecord(current)
+	candidate.Provider = curCopy.Provider
+	candidate.SubscriptionID = curCopy.SubscriptionID
+
+	curRank := curCopy.Rank
+	if curRank == 0 {
+		curRank = StateRank(curCopy.State)
+	}
+	curRestriction := curCopy.Restriction
+	if curRestriction == 0 {
+		curRestriction = RestrictionLevel(curCopy.State)
+	}
+	curEff := curCopy.EffectiveTime()
+
+	isStrictlyNewer := !incomingEff.IsZero() && !curEff.IsZero() && incomingEff.After(curEff)
+
 	if candidate.CurrentPeriodEnd == nil {
-		candidate.CurrentPeriodEnd = current.CurrentPeriodEnd
-	} else if current.CurrentPeriodEnd != nil && current.CurrentPeriodEnd.After(*candidate.CurrentPeriodEnd) {
-		// Never shrink current period end on out-of-order updates.
-		candidate.CurrentPeriodEnd = current.CurrentPeriodEnd
+		candidate.CurrentPeriodEnd = cloneTimePtr(curCopy.CurrentPeriodEnd)
+	} else if curCopy.CurrentPeriodEnd != nil && curCopy.CurrentPeriodEnd.After(*candidate.CurrentPeriodEnd) {
+		// Allow strictly newer authoritative subscription snapshots to reduce the billing period
+		// (e.g. billing-anchor or plan changes), while still preventing out-of-order shrinkage.
+		if !(tr.Kind.IsSubscriptionKind() && isStrictlyNewer) {
+			candidate.CurrentPeriodEnd = cloneTimePtr(curCopy.CurrentPeriodEnd)
+		}
 	}
 	if candidate.State == StateActive || candidate.State == StateTrialing {
 		candidate.EndsAt = nil
 	} else if candidate.EndsAt == nil {
-		candidate.EndsAt = current.EndsAt
+		candidate.EndsAt = cloneTimePtr(curCopy.EndsAt)
 	}
-
-	curRank := current.Rank
-	if curRank == 0 {
-		curRank = StateRank(current.State)
-	}
-	curRestriction := current.Restriction
-	if curRestriction == 0 {
-		curRestriction = RestrictionLevel(current.State)
-	}
-	curEff := current.EffectiveTime()
 
 	// 1. Strictly terminal states (expired, revoked) can never go backward.
 	// Only an upgrade to an even stricter terminal rank (expired -> revoked) is allowed.
-	if IsStrictlyTerminalState(current.State) {
+	if IsStrictlyTerminalState(curCopy.State) {
 		if IsStrictlyTerminalState(tr.TargetState) && incomingRank > curRank {
 			return candidate, true, "terminal_upgraded"
 		}
-		return *current, false, "ignored_terminal_state"
+		return curCopy, false, "ignored_terminal_state"
 	}
 
 	// 2. Canceled state is terminal unless escalating to expired/revoked OR
 	// explicitly resumed with policy.AllowResumeFromCanceled and a strictly newer timestamp.
-	if current.State == StateCanceled {
+	if curCopy.State == StateCanceled {
 		if IsStrictlyTerminalState(tr.TargetState) {
 			return candidate, true, "terminal_upgraded"
 		}
-		if policy.AllowResumeFromCanceled && tr.Kind == KindSubscriptionResumed && !incomingEff.IsZero() && incomingEff.After(curEff) {
+		if policy.AllowResumeFromCanceled && tr.Kind == KindSubscriptionResumed && isStrictlyNewer {
 			return candidate, true, "resumed_from_canceled"
 		}
-		return *current, false, "ignored_terminal_canceled"
+		return curCopy, false, "ignored_terminal_canceled"
 	}
 
 	// 3. Strictly terminal incoming transitions (expired, revoked) ALWAYS apply,
@@ -324,25 +346,25 @@ func ApplySubscriptionTransition(
 	}
 
 	// 4. Legacy baseline override: more restrictive provider state wins even with older clock.
-	if current.LegacyBaseline && incomingRestriction > curRestriction {
+	if curCopy.LegacyBaseline && incomingRestriction > curRestriction {
 		return candidate, true, "overrode_legacy_baseline"
 	}
 
 	// 5. Monotonic timestamp comparison.
 	if !incomingEff.IsZero() && !curEff.IsZero() {
 		if incomingEff.Before(curEff) {
-			return *current, false, "ignored_stale_timestamp"
+			return curCopy, false, "ignored_stale_timestamp"
 		}
 		if incomingEff.Equal(curEff) {
 			if incomingRank < curRank {
-				return *current, false, "ignored_lower_rank_same_timestamp"
+				return curCopy, false, "ignored_lower_rank_same_timestamp"
 			}
-			if incomingRank == curRank && tr.TargetState == current.State {
+			if incomingRank == curRank && tr.TargetState == curCopy.State {
 				// Allow period extension or newer event ID at same timestamp & state.
-				if candidate.CurrentPeriodEnd != nil && (current.CurrentPeriodEnd == nil || candidate.CurrentPeriodEnd.After(*current.CurrentPeriodEnd)) {
+				if candidate.CurrentPeriodEnd != nil && (curCopy.CurrentPeriodEnd == nil || candidate.CurrentPeriodEnd.After(*curCopy.CurrentPeriodEnd)) {
 					return candidate, true, "period_extended"
 				}
-				return *current, false, "ignored_same_state_same_timestamp"
+				return curCopy, false, "ignored_same_state_same_timestamp"
 			}
 		}
 	}
@@ -350,19 +372,23 @@ func ApplySubscriptionTransition(
 	// 6. Prevent backward regression into pre-activation states (incomplete / trialing)
 	// once a subscription has already reached active or beyond.
 	if curRank >= StateRank(StateActive) && (tr.TargetState == StateIncomplete || tr.TargetState == StateTrialing) {
-		return *current, false, "ignored_pre_activation_regression"
+		return curCopy, false, "ignored_pre_activation_regression"
 	}
 
 	// 7. Legitimate active-lifecycle transitions:
 	// - incomplete -> trialing -> active
 	// - active <-> past_due (payment failure / recovery renewal)
-	// - active <-> paused (pause / resume)
-	// - active <-> cancel_scheduled (schedule cancel / resume)
+	// - active <-> paused (pause / explicit resume or authoritative subscription update)
+	// - active <-> cancel_scheduled (schedule cancel / explicit resume or authoritative subscription update)
 	// - any -> canceled
-	if tr.TargetState == StateActive && (current.State == StateCancelScheduled || current.State == StatePaused) {
-		// Require explicit resume or update with CancelAtPeriodEnd=false to leave paused/cancel_scheduled.
-		if tr.Kind == KindSubscriptionCreated {
-			return *current, false, "ignored_created_over_later_state"
+	if tr.TargetState == StateActive && (curCopy.State == StateCancelScheduled || curCopy.State == StatePaused) {
+		// Require explicit resume or authoritative subscription update (with CancelAtPeriodEnd=false)
+		// to leave paused/cancel_scheduled. Neither created nor ordinary renewal resumes these states.
+		switch tr.Kind {
+		case KindSubscriptionCreated:
+			return curCopy, false, "ignored_created_over_later_state"
+		case KindRenewal:
+			return curCopy, false, "ignored_renewal_over_restricted_state"
 		}
 	}
 

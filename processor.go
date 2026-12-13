@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"go.laravel.com/web"
 )
 
@@ -21,6 +22,9 @@ const (
 	DefaultTombstoneWindow = 7 * 24 * time.Hour
 	// DefaultMaxBodyBytes limits HTTP webhook request bodies to 4 MiB.
 	DefaultMaxBodyBytes int64 = 4 << 20
+	// defaultFinalizeTimeout bounds detached cleanup/finalization operations
+	// when the incoming HTTP request context has already been canceled.
+	defaultFinalizeTimeout = 5 * time.Second
 )
 
 // Outcome classifies the result of processing a webhook event.
@@ -43,6 +47,11 @@ type Verifier func(ctx context.Context, headers http.Header, body []byte) error
 // non-tombstoned, non-stale normalized events.
 type EventHandler func(ctx context.Context, event *NormalizedEvent, info ProcessInfo) error
 
+// TxEventHandler is the user callback invoked inside the same PostgreSQL transaction
+// as webhook event acquisition, tombstone updates, subscription state transition,
+// and event finalization via Processor.ProcessEventTransactional.
+type TxEventHandler func(ctx context.Context, tx pgx.Tx, event *NormalizedEvent, info ProcessInfo) error
+
 // ProcessInfo delivers state-machine and tombstone context to EventHandler.
 type ProcessInfo struct {
 	Tombstone            *RefundTombstone
@@ -52,7 +61,19 @@ type ProcessInfo struct {
 	StateReason          string
 }
 
-// ProcessResult is returned by Processor.ProcessRaw and Processor.ProcessEvent.
+func cloneProcessInfo(in ProcessInfo) ProcessInfo {
+	out := in
+	if in.Tombstone != nil {
+		cp := cloneTombstone(in.Tombstone)
+		out.Tombstone = &cp
+	}
+	out.PreviousSubscription = cloneSubscriptionRecord(in.PreviousSubscription)
+	out.Subscription = cloneSubscriptionRecord(in.Subscription)
+	return out
+}
+
+// ProcessResult is returned by Processor.ProcessRaw, Processor.ProcessEvent,
+// and Processor.ProcessEventTransactional.
 type ProcessResult struct {
 	Outcome              Outcome             `json:"outcome"`
 	Event                *NormalizedEvent    `json:"event,omitempty"`
@@ -88,13 +109,21 @@ type ProcessorConfig struct {
 	Now func() time.Time
 }
 
+type entityLockEntry struct {
+	sem  chan struct{}
+	refs int
+}
+
+type heldEntityLocksKey struct{}
+
 // Processor orchestrates multi-provider webhook verification, normalization,
 // idempotent event logging, refund tombstone protection, monotonic subscription
 // state transitions, and user callback dispatch.
 type Processor struct {
-	cfg   ProcessorConfig
-	store EventLogStore
-	locks [64]sync.Mutex // striped in-process serialization per order/subscription key
+	cfg         ProcessorConfig
+	store       EventLogStore
+	entityMu    sync.Mutex
+	entityLocks map[string]*entityLockEntry
 }
 
 // NewProcessor creates a Processor with sensible defaults.
@@ -103,7 +132,9 @@ func NewProcessor(cfg ProcessorConfig) *Processor {
 	if store == nil {
 		store = NewMemoryStore()
 	}
-	if cfg.TombstoneWindow == 0 && !cfg.DisableTombstoneWindow {
+	if cfg.DisableTombstoneWindow {
+		cfg.TombstoneWindow = 0
+	} else if cfg.TombstoneWindow == 0 {
 		cfg.TombstoneWindow = DefaultTombstoneWindow
 	}
 	if cfg.MaxBodyBytes <= 0 {
@@ -119,21 +150,71 @@ func NewProcessor(cfg ProcessorConfig) *Processor {
 		}
 	}
 	cfg.Verifiers = verifiers
-	return &Processor{cfg: cfg, store: store}
+	return &Processor{
+		cfg:         cfg,
+		store:       store,
+		entityLocks: make(map[string]*entityLockEntry),
+	}
 }
 
 // Store returns the underlying EventLogStore.
 func (p *Processor) Store() EventLogStore { return p.store }
 
-func (p *Processor) lockEntity(key string) func() {
+func (p *Processor) acquireEntityLock(ctx context.Context, key string) (context.Context, func(), error) {
 	if key == "" {
-		return func() {}
+		return ctx, func() {}, nil
 	}
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	idx := h.Sum32() % uint32(len(p.locks))
-	p.locks[idx].Lock()
-	return p.locks[idx].Unlock
+	if held, _ := ctx.Value(heldEntityLocksKey{}).(map[string]struct{}); held != nil {
+		if _, alreadyHeld := held[key]; alreadyHeld {
+			return ctx, nil, ErrReentrantEntityLock
+		}
+	}
+
+	p.entityMu.Lock()
+	if p.entityLocks == nil {
+		p.entityLocks = make(map[string]*entityLockEntry)
+	}
+	entry, ok := p.entityLocks[key]
+	if !ok {
+		entry = &entityLockEntry{sem: make(chan struct{}, 1)}
+		p.entityLocks[key] = entry
+	}
+	entry.refs++
+	p.entityMu.Unlock()
+
+	releaseRef := func() {
+		p.entityMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && p.entityLocks[key] == entry {
+			delete(p.entityLocks, key)
+		}
+		p.entityMu.Unlock()
+	}
+
+	select {
+	case entry.sem <- struct{}{}:
+	case <-ctx.Done():
+		releaseRef()
+		return ctx, nil, ctx.Err()
+	}
+
+	nextHeld := make(map[string]struct{})
+	if held, _ := ctx.Value(heldEntityLocksKey{}).(map[string]struct{}); held != nil {
+		for k := range held {
+			nextHeld[k] = struct{}{}
+		}
+	}
+	nextHeld[key] = struct{}{}
+	nextCtx := context.WithValue(ctx, heldEntityLocksKey{}, nextHeld)
+
+	var once sync.Once
+	unlock := func() {
+		once.Do(func() {
+			<-entry.sem
+			releaseRef()
+		})
+	}
+	return nextCtx, unlock, nil
 }
 
 func (p *Processor) verifierFor(provider Provider) Verifier {
@@ -146,6 +227,79 @@ func (p *Processor) verifierFor(provider Provider) Verifier {
 		}
 	}
 	return nil
+}
+
+func detachedFinalizeCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	base := ctx
+	if base == nil {
+		base = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(base), defaultFinalizeTimeout)
+}
+
+func paymentSpecificRefsForKind(ev *NormalizedEvent) []string {
+	refs := ev.AllOrderRefs()
+	if ev.Kind != KindRenewal || strings.TrimSpace(ev.SubscriptionID) == "" {
+		return refs
+	}
+	subID := strings.TrimSpace(ev.SubscriptionID)
+	out := make([]string, 0, len(refs))
+	for _, r := range refs {
+		if r != subID {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (p *Processor) buildRefundTombstone(ev *NormalizedEvent) (RefundTombstone, bool) {
+	refs := ev.AllOrderRefs()
+	if len(refs) == 0 {
+		return RefundTombstone{}, false
+	}
+	if ev.Kind == KindDispute {
+		if !p.cfg.RecordDisputeTombstones {
+			return RefundTombstone{}, false
+		}
+		return RefundTombstone{
+			Provider:      ev.Provider,
+			OrderID:       ev.OrderID,
+			Refs:          refs,
+			EventID:       ev.EventID,
+			Full:          true,
+			RefundedCents: ev.AmountCents,
+			TotalCents:    ev.AmountCents,
+			Currency:      ev.Currency,
+			Reason:        "dispute",
+			OccurredAt:    ev.OccurredAt,
+			RecordedAt:    p.cfg.Now().UTC(),
+		}, true
+	}
+
+	if p.cfg.TombstoneWindow > 0 && !ev.OccurredAt.IsZero() {
+		if p.cfg.Now().UTC().Sub(ev.OccurredAt.UTC()) > p.cfg.TombstoneWindow {
+			return RefundTombstone{}, false
+		}
+	}
+	reason := ""
+	if ev.Metadata != nil {
+		reason, _ = ev.Metadata["refund_reason"].(string)
+	}
+	return RefundTombstone{
+		Provider:      ev.Provider,
+		OrderID:       ev.OrderID,
+		Refs:          refs,
+		EventID:       ev.EventID,
+		RefundID:      ev.RefundID,
+		Full:          ev.Kind == KindRefund,
+		Cumulative:    ev.RefundAmountCumulative,
+		RefundedCents: ev.RefundedCents,
+		TotalCents:    ev.AmountCents,
+		Currency:      ev.Currency,
+		Reason:        reason,
+		OccurredAt:    ev.OccurredAt,
+		RecordedAt:    p.cfg.Now().UTC(),
+	}, true
 }
 
 // ProcessRaw verifies (if a Verifier is registered for provider), normalizes,
@@ -169,127 +323,128 @@ func (p *Processor) ProcessEvent(ctx context.Context, event *NormalizedEvent) (P
 	if event == nil || strings.TrimSpace(event.EventID) == "" {
 		return ProcessResult{}, ErrMissingEventID
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Capture an immutable snapshot of event identity and fields immediately so
+	// callback mutations can never corrupt event finalization or state persistence.
+	snap := cloneNormalizedEvent(event)
+	claimProvider := snap.Provider
+	claimEventID := strings.TrimSpace(snap.EventID)
+	claimSubID := strings.TrimSpace(snap.SubscriptionID)
+	claimSettlementKey := strings.TrimSpace(snap.SettlementKey)
+	claimKind := snap.Kind
 
 	// 1. Atomic idempotency claim.
-	acq, err := p.store.Acquire(ctx, event)
+	acq, err := p.store.Acquire(ctx, snap)
 	if err != nil {
-		return ProcessResult{Event: event}, err
+		return ProcessResult{Event: cloneNormalizedEvent(snap)}, err
 	}
 	if acq.Duplicate {
-		return ProcessResult{Outcome: OutcomeDuplicate, Event: event}, nil
+		return ProcessResult{Outcome: OutcomeDuplicate, Event: cloneNormalizedEvent(snap)}, nil
 	}
 	if acq.InProgress {
-		return ProcessResult{Outcome: OutcomeInProgress, Event: event}, ErrEventInProgress
+		return ProcessResult{Outcome: OutcomeInProgress, Event: cloneNormalizedEvent(snap)}, ErrEventInProgress
+	}
+	claimLeaseToken := acq.LeaseToken
+
+	markProcessedStore := func(fctx context.Context) error {
+		if ls, ok := p.store.(LeaseEventLogStore); ok && claimLeaseToken != "" {
+			return ls.MarkProcessedWithLease(fctx, claimProvider, claimEventID, claimLeaseToken)
+		}
+		return p.store.MarkProcessed(fctx, claimProvider, claimEventID)
 	}
 
-	// Serialize entity mutations (order / subscription) in-process for safe concurrency.
-	entityKey := ""
-	if event.SubscriptionID != "" {
-		entityKey = string(event.Provider) + ":sub:" + event.SubscriptionID
-	} else if event.OrderID != "" {
-		entityKey = string(event.Provider) + ":ord:" + event.OrderID
+	markFailedStore := func(fctx context.Context, cause error) error {
+		if ls, ok := p.store.(LeaseEventLogStore); ok && claimLeaseToken != "" {
+			return ls.MarkFailedWithLease(fctx, claimProvider, claimEventID, claimLeaseToken, cause)
+		}
+		return p.store.MarkFailed(fctx, claimProvider, claimEventID, cause)
 	}
-	unlock := p.lockEntity(entityKey)
-	defer unlock()
 
-	// Ensure any panic releases the event as failed so it never gets wedged in-progress.
+	// Ensure any panic releases the event as failed using a bounded detached context
+	// so it never gets wedged in-progress.
 	finalized := false
 	defer func() {
 		if !finalized {
 			if r := recover(); r != nil {
-				_ = p.store.MarkFailed(context.WithoutCancel(ctx), event.Provider, event.EventID, fmt.Errorf("handler panic: %v", r))
+				fctx, cancel := detachedFinalizeCtx(ctx)
+				_ = markFailedStore(fctx, fmt.Errorf("handler panic: %v", r))
+				cancel()
 				panic(r)
 			}
 		}
 	}()
 
 	markDone := func(outcome Outcome, res ProcessResult) (ProcessResult, error) {
-		if err := p.store.MarkProcessed(ctx, event.Provider, event.EventID); err != nil {
-			_ = p.store.MarkFailed(ctx, event.Provider, event.EventID, err)
-			finalized = true
-			return ProcessResult{}, err
+		fctx, cancel := detachedFinalizeCtx(ctx)
+		procErr := markProcessedStore(fctx)
+		cancel()
+		if procErr != nil {
+			failCtx, failCancel := detachedFinalizeCtx(ctx)
+			failErr := markFailedStore(failCtx, procErr)
+			failCancel()
+			if failErr == nil {
+				finalized = true
+				return ProcessResult{}, procErr
+			}
+			return ProcessResult{}, errors.Join(procErr, failErr)
 		}
 		finalized = true
 		res.Outcome = outcome
-		res.Event = event
+		res.Event = cloneNormalizedEvent(snap)
 		return res, nil
 	}
 
 	markErr := func(cause error) (ProcessResult, error) {
-		_ = p.store.MarkFailed(context.WithoutCancel(ctx), event.Provider, event.EventID, cause)
-		finalized = true
-		return ProcessResult{Event: event}, cause
+		fctx, cancel := detachedFinalizeCtx(ctx)
+		failErr := markFailedStore(fctx, cause)
+		cancel()
+		if failErr == nil {
+			finalized = true
+			return ProcessResult{Event: cloneNormalizedEvent(snap)}, cause
+		}
+		return ProcessResult{Event: cloneNormalizedEvent(snap)}, errors.Join(cause, failErr)
 	}
 
 	// 2. Ignored provider events.
-	if event.Kind == KindIgnored && !p.cfg.ForwardIgnoredToHandler {
+	if claimKind == KindIgnored && !p.cfg.ForwardIgnoredToHandler {
 		return markDone(OutcomeIgnored, ProcessResult{})
+	}
+
+	// 2b. Checkout settlement deduplication (e.g. Stripe checkout.session.completed vs async_payment_succeeded).
+	if claimSettlementKey != "" {
+		if ss, ok := p.store.(SettlementDedupStore); ok {
+			settled, err := ss.IsSettled(ctx, claimProvider, claimSettlementKey)
+			if err != nil {
+				return markErr(err)
+			}
+			if settled {
+				return markDone(OutcomeDuplicate, ProcessResult{})
+			}
+		}
 	}
 
 	var info ProcessInfo
 
 	// 3. Refund tombstones:
 	//    - On refund/partial_refund (and optionally dispute): record tombstone first.
-	//    - On purchase/subscription_created: block resurrection if full tombstone exists!
-	switch event.Kind {
-	case KindRefund, KindPartialRefund:
-		if len(event.AllOrderRefs()) > 0 {
-			shouldRecord := true
-			if p.cfg.TombstoneWindow > 0 && !event.OccurredAt.IsZero() {
-				if p.cfg.Now().UTC().Sub(event.OccurredAt.UTC()) > p.cfg.TombstoneWindow {
-					shouldRecord = false
-				}
-			}
-			if shouldRecord {
-				reason := ""
-				if event.Metadata != nil {
-					reason, _ = event.Metadata["refund_reason"].(string)
-				}
-				tomb, err := p.store.RecordRefundTombstone(ctx, RefundTombstone{
-					Provider:      event.Provider,
-					OrderID:       event.OrderID,
-					Refs:          event.AllOrderRefs(),
-					EventID:       event.EventID,
-					Full:          event.Kind == KindRefund,
-					RefundedCents: event.RefundedCents,
-					TotalCents:    event.AmountCents,
-					Currency:      event.Currency,
-					Reason:        reason,
-					OccurredAt:    event.OccurredAt,
-					RecordedAt:    p.cfg.Now().UTC(),
-				})
-				if err != nil {
-					return markErr(err)
-				}
-				info.Tombstone = tomb
-			}
-		}
-
-	case KindDispute:
-		if p.cfg.RecordDisputeTombstones && len(event.AllOrderRefs()) > 0 {
-			tomb, err := p.store.RecordRefundTombstone(ctx, RefundTombstone{
-				Provider:      event.Provider,
-				OrderID:       event.OrderID,
-				Refs:          event.AllOrderRefs(),
-				EventID:       event.EventID,
-				Full:          true,
-				RefundedCents: event.AmountCents,
-				TotalCents:    event.AmountCents,
-				Currency:      event.Currency,
-				Reason:        "dispute",
-				OccurredAt:    event.OccurredAt,
-				RecordedAt:    p.cfg.Now().UTC(),
-			})
+	//    - On purchase/subscription_created/renewal: block resurrection if full tombstone exists.
+	switch claimKind {
+	case KindRefund, KindPartialRefund, KindDispute:
+		if tombReq, ok := p.buildRefundTombstone(snap); ok {
+			tomb, err := p.store.RecordRefundTombstone(ctx, tombReq)
 			if err != nil {
 				return markErr(err)
 			}
 			info.Tombstone = tomb
 		}
 
-	case KindPurchase, KindSubscriptionCreated:
-		refs := event.AllOrderRefs()
+	case KindPurchase, KindSubscriptionCreated, KindRenewal:
+		refs := paymentSpecificRefsForKind(snap)
 		if len(refs) > 0 {
-			refunded, tomb, err := p.store.IsRefunded(ctx, event.Provider, event.OrderID, refs...)
+			refunded, tomb, err := p.store.IsRefunded(ctx, claimProvider, "", refs...)
 			if err != nil {
 				return markErr(err)
 			}
@@ -300,45 +455,103 @@ func (p *Processor) ProcessEvent(ctx context.Context, event *NormalizedEvent) (P
 		}
 	}
 
-	// 4. Monotonic subscription state machine guard.
-	var pendingSubRecord *SubscriptionRecord
-	if tr := TransitionFromEvent(event); tr != nil {
-		cur, err := p.store.GetSubscriptionState(ctx, event.Provider, event.SubscriptionID)
+	// 4. Monotonic subscription state machine guard (preview before callback).
+	var pendingTransition *SubscriptionTransition
+	if tr := TransitionFromEvent(snap); tr != nil {
+		cur, err := p.store.GetSubscriptionState(ctx, claimProvider, claimSubID)
 		if err != nil {
 			return markErr(err)
 		}
 		next, applied, reason := ApplySubscriptionTransition(cur, *tr, p.cfg.StateMachinePolicy)
-		next.Provider = event.Provider
-		next.SubscriptionID = event.SubscriptionID
+		next.Provider = claimProvider
+		next.SubscriptionID = claimSubID
 
-		info.PreviousSubscription = cur
-		info.Subscription = &next
+		info.PreviousSubscription = cloneSubscriptionRecord(cur)
+		info.Subscription = cloneSubscriptionRecord(&next)
 		info.StateApplied = applied
 		info.StateReason = reason
 
 		if !applied {
-			return markDone(OutcomeStale, ProcessResult{
-				Tombstone:            info.Tombstone,
-				PreviousSubscription: cur,
-				Subscription:         &next,
-				StateApplied:         false,
-				StateReason:          reason,
-			})
+			// Stale/restricted subscription transitions on pure lifecycle events short-circuit to OutcomeStale.
+			// Financially distinct renewal invoices still invoke the handler with StateApplied=false
+			// while preserving the newer/restricted subscription state!
+			if claimKind != KindRenewal {
+				return markDone(OutcomeStale, ProcessResult{
+					Tombstone:            info.Tombstone,
+					PreviousSubscription: cloneSubscriptionRecord(cur),
+					Subscription:         cloneSubscriptionRecord(&next),
+					StateApplied:         false,
+					StateReason:          reason,
+				})
+			}
+		} else {
+			pendingTransition = tr
 		}
-		pendingSubRecord = &next
 	}
 
-	// 5. Invoke user handler BEFORE persisting state transition & marking processed
-	// so transient handler failures leave state clean and allow clean provider retry!
+	// 5. Invoke user handler OUTSIDE any entity lock with independent deep-copied
+	// arguments so reentrant processing never deadlocks and mutations cannot corrupt state.
 	if p.cfg.Handler != nil {
-		if err := p.cfg.Handler(ctx, event, info); err != nil {
+		handlerEvent := cloneNormalizedEvent(snap)
+		handlerInfo := cloneProcessInfo(info)
+		if err := p.cfg.Handler(ctx, handlerEvent, handlerInfo); err != nil {
 			return markErr(err)
 		}
 	}
 
-	if pendingSubRecord != nil {
-		if err := p.store.SaveSubscriptionState(ctx, event.Provider, event.SubscriptionID, *pendingSubRecord); err != nil {
-			return markErr(err)
+	// 6. Atomically re-evaluate and persist subscription state transition.
+	if pendingTransition != nil {
+		fctx, cancel := detachedFinalizeCtx(ctx)
+		if atomicStore, ok := p.store.(AtomicSubscriptionStore); ok {
+			prev, next, applied, reason, err := atomicStore.TransitionSubscriptionState(fctx, claimProvider, claimSubID, *pendingTransition, p.cfg.StateMachinePolicy)
+			cancel()
+			if err != nil {
+				return markErr(err)
+			}
+			info.PreviousSubscription = prev
+			info.Subscription = cloneSubscriptionRecord(&next)
+			info.StateApplied = applied
+			info.StateReason = reason
+		} else {
+			entityKey := string(claimProvider) + ":sub:" + claimSubID
+			_, unlock, lockErr := p.acquireEntityLock(fctx, entityKey)
+			if lockErr != nil {
+				cancel()
+				return markErr(lockErr)
+			}
+			cur, getErr := p.store.GetSubscriptionState(fctx, claimProvider, claimSubID)
+			if getErr != nil {
+				unlock()
+				cancel()
+				return markErr(getErr)
+			}
+			next, applied, reason := ApplySubscriptionTransition(cur, *pendingTransition, p.cfg.StateMachinePolicy)
+			next.Provider = claimProvider
+			next.SubscriptionID = claimSubID
+			if applied {
+				if saveErr := p.store.SaveSubscriptionState(fctx, claimProvider, claimSubID, next); saveErr != nil {
+					unlock()
+					cancel()
+					return markErr(saveErr)
+				}
+			}
+			unlock()
+			cancel()
+			info.PreviousSubscription = cloneSubscriptionRecord(cur)
+			info.Subscription = cloneSubscriptionRecord(&next)
+			info.StateApplied = applied
+			info.StateReason = reason
+		}
+	}
+
+	if claimSettlementKey != "" {
+		if ss, ok := p.store.(SettlementDedupStore); ok {
+			fctx, cancel := detachedFinalizeCtx(ctx)
+			settleErr := ss.MarkSettled(fctx, claimProvider, claimSettlementKey, claimEventID)
+			cancel()
+			if settleErr != nil {
+				return markErr(settleErr)
+			}
 		}
 	}
 
@@ -349,6 +562,173 @@ func (p *Processor) ProcessEvent(ctx context.Context, event *NormalizedEvent) (P
 		StateApplied:         info.StateApplied,
 		StateReason:          info.StateReason,
 	})
+}
+
+// ProcessEventTransactional executes event acquisition, tombstone updates, monotonic
+// subscription state transitions, user business database writes (via handler), and
+// event completion atomically within a single PostgreSQL transaction.
+//
+// If handler, persistence, or commit fails, the entire transaction rolls back so
+// retries produce at most one committed business effect. Requires PostgresStore.
+func (p *Processor) ProcessEventTransactional(ctx context.Context, event *NormalizedEvent, handler TxEventHandler) (ProcessResult, error) {
+	if event == nil || strings.TrimSpace(event.EventID) == "" {
+		return ProcessResult{}, ErrMissingEventID
+	}
+	pgStore, ok := p.store.(*PostgresStore)
+	if !ok {
+		return ProcessResult{}, errors.New("paymentwebhooks: ProcessEventTransactional requires PostgresStore")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	snap := cloneNormalizedEvent(event)
+	claimProvider := snap.Provider
+	claimEventID := strings.TrimSpace(snap.EventID)
+	claimSubID := strings.TrimSpace(snap.SubscriptionID)
+	claimSettlementKey := strings.TrimSpace(snap.SettlementKey)
+	claimKind := snap.Kind
+
+	// Acquire advisory locks in a canonical deterministic order: event, order refs (sorted), subscription.
+	locks := []LockScope{{
+		Namespace: "event",
+		Key:       string(claimProvider) + ":" + claimEventID,
+	}}
+	if claimKind == KindRefund || claimKind == KindPartialRefund || (claimKind == KindDispute && p.cfg.RecordDisputeTombstones) {
+		refs := snap.AllOrderRefs()
+		sort.Strings(refs)
+		for _, ref := range refs {
+			locks = append(locks, LockScope{
+				Namespace: "order",
+				Key:       string(claimProvider) + ":" + ref,
+			})
+		}
+	}
+	if claimSubID != "" {
+		locks = append(locks, LockScope{
+			Namespace: "subscription",
+			Key:       string(claimProvider) + ":" + claimSubID,
+		})
+	}
+
+	var result ProcessResult
+	err := pgStore.WithScopedTx(ctx, locks, func(tx pgx.Tx) error {
+		acq, err := pgStore.acquireTx(ctx, tx, snap)
+		if err != nil {
+			return err
+		}
+		if acq.Duplicate {
+			result = ProcessResult{Outcome: OutcomeDuplicate, Event: cloneNormalizedEvent(snap)}
+			return nil
+		}
+		if acq.InProgress {
+			result = ProcessResult{Outcome: OutcomeInProgress, Event: cloneNormalizedEvent(snap)}
+			return ErrEventInProgress
+		}
+
+		if claimKind == KindIgnored && !p.cfg.ForwardIgnoredToHandler {
+			if err := pgStore.markProcessedTx(ctx, tx, claimProvider, claimEventID, acq.LeaseToken, ""); err != nil {
+				return err
+			}
+			result = ProcessResult{Outcome: OutcomeIgnored, Event: cloneNormalizedEvent(snap)}
+			return nil
+		}
+
+		if claimSettlementKey != "" {
+			sql := fmt.Sprintf(`SELECT 1 FROM %s WHERE provider = $1 AND settlement_key = $2 AND status = $3 LIMIT 1`, pgStore.eventsTable)
+			var one int
+			qErr := tx.QueryRow(ctx, sql, string(claimProvider), claimSettlementKey, string(EventStatusProcessed)).Scan(&one)
+			if qErr == nil {
+				if err := pgStore.markProcessedTx(ctx, tx, claimProvider, claimEventID, acq.LeaseToken, ""); err != nil {
+					return err
+				}
+				result = ProcessResult{Outcome: OutcomeDuplicate, Event: cloneNormalizedEvent(snap)}
+				return nil
+			}
+			if !errors.Is(qErr, pgx.ErrNoRows) {
+				return qErr
+			}
+		}
+
+		var info ProcessInfo
+		switch claimKind {
+		case KindRefund, KindPartialRefund, KindDispute:
+			if tombReq, ok := p.buildRefundTombstone(snap); ok {
+				tomb, err := pgStore.recordRefundTombstoneTx(ctx, tx, tombReq)
+				if err != nil {
+					return err
+				}
+				info.Tombstone = tomb
+			}
+		case KindPurchase, KindSubscriptionCreated, KindRenewal:
+			refs := paymentSpecificRefsForKind(snap)
+			if len(refs) > 0 {
+				refunded, tomb, err := pgStore.isRefundedQuery(ctx, tx.QueryRow, claimProvider, "", refs...)
+				if err != nil {
+					return err
+				}
+				if refunded {
+					if err := pgStore.markProcessedTx(ctx, tx, claimProvider, claimEventID, acq.LeaseToken, ""); err != nil {
+						return err
+					}
+					result = ProcessResult{Outcome: OutcomeTombstoned, Event: cloneNormalizedEvent(snap), Tombstone: tomb}
+					return nil
+				}
+				info.Tombstone = tomb
+			}
+		}
+
+		if tr := TransitionFromEvent(snap); tr != nil {
+			prev, next, applied, reason, err := pgStore.transitionSubscriptionStateTx(ctx, tx, claimProvider, claimSubID, *tr, p.cfg.StateMachinePolicy)
+			if err != nil {
+				return err
+			}
+			info.PreviousSubscription = prev
+			info.Subscription = cloneSubscriptionRecord(&next)
+			info.StateApplied = applied
+			info.StateReason = reason
+			if !applied && claimKind != KindRenewal {
+				if err := pgStore.markProcessedTx(ctx, tx, claimProvider, claimEventID, acq.LeaseToken, ""); err != nil {
+					return err
+				}
+				result = ProcessResult{
+					Outcome:              OutcomeStale,
+					Event:                cloneNormalizedEvent(snap),
+					Tombstone:            info.Tombstone,
+					PreviousSubscription: info.PreviousSubscription,
+					Subscription:         info.Subscription,
+					StateApplied:         false,
+					StateReason:          reason,
+				}
+				return nil
+			}
+		}
+
+		if handler != nil {
+			if err := handler(ctx, tx, cloneNormalizedEvent(snap), cloneProcessInfo(info)); err != nil {
+				return err
+			}
+		}
+
+		if err := pgStore.markProcessedTx(ctx, tx, claimProvider, claimEventID, acq.LeaseToken, claimSettlementKey); err != nil {
+			return err
+		}
+
+		result = ProcessResult{
+			Outcome:              OutcomeProcessed,
+			Event:                cloneNormalizedEvent(snap),
+			Tombstone:            info.Tombstone,
+			PreviousSubscription: info.PreviousSubscription,
+			Subscription:         info.Subscription,
+			StateApplied:         info.StateApplied,
+			StateReason:          info.StateReason,
+		}
+		return nil
+	})
+	if err != nil {
+		return ProcessResult{Event: cloneNormalizedEvent(snap)}, err
+	}
+	return result, nil
 }
 
 // HTTPHandler returns a stdlib http.Handler for receiving webhooks from provider.

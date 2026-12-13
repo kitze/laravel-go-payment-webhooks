@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -720,23 +721,57 @@ func TestProcessorConcurrentRaceAndInFlight(t *testing.T) {
 
 type fakePGXDB struct {
 	mu            sync.Mutex
+	lockMu        sync.Mutex
+	advisoryLocks map[string]chan struct{}
 	locksAcquired []string
 	execs         []string
 	events        map[string]pw.WebhookEventLog
+	settlements   map[string]string
 	tombstones    map[string]pw.RefundTombstone
+	rawPartials   map[string][]byte // optional override to inject malformed JSONB
 	subs          map[string]pw.SubscriptionRecord
+	commitErr     error
 }
 
 func newFakePGXDB() *fakePGXDB {
 	return &fakePGXDB{
-		events:     make(map[string]pw.WebhookEventLog),
-		tombstones: make(map[string]pw.RefundTombstone),
-		subs:       make(map[string]pw.SubscriptionRecord),
+		advisoryLocks: make(map[string]chan struct{}),
+		events:        make(map[string]pw.WebhookEventLog),
+		settlements:   make(map[string]string),
+		tombstones:    make(map[string]pw.RefundTombstone),
+		rawPartials:   make(map[string][]byte),
+		subs:          make(map[string]pw.SubscriptionRecord),
+	}
+}
+
+func (f *fakePGXDB) acquireAdvisoryLock(ctx context.Context, lockKey string) error {
+	f.lockMu.Lock()
+	ch, ok := f.advisoryLocks[lockKey]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		f.advisoryLocks[lockKey] = ch
+	}
+	f.lockMu.Unlock()
+
+	select {
+	case ch <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (f *fakePGXDB) releaseAdvisoryLock(lockKey string) {
+	f.lockMu.Lock()
+	ch := f.advisoryLocks[lockKey]
+	f.lockMu.Unlock()
+	if ch != nil {
+		<-ch
 	}
 }
 
 func (f *fakePGXDB) Begin(_ context.Context) (pgx.Tx, error) {
-	return &fakePGXTx{db: f}, nil
+	return &fakePGXTx{db: f, heldLocks: make(map[string]struct{})}, nil
 }
 
 func (f *fakePGXDB) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
@@ -746,8 +781,8 @@ func (f *fakePGXDB) Exec(_ context.Context, sql string, args ...any) (pgconn.Com
 	return pgconn.NewCommandTag("OK"), nil
 }
 
-func (f *fakePGXDB) Query(_ context.Context, _ string, _ ...any) (pgx.Rows, error) {
-	return nil, errors.New("not implemented")
+func (f *fakePGXDB) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return f.queryLocked(sql, args...)
 }
 
 func (f *fakePGXDB) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
@@ -785,11 +820,76 @@ func (r fakeRow) Scan(dest ...any) error {
 	return nil
 }
 
+type fakeRows struct {
+	pgx.Rows
+	rows []fakeRow
+	idx  int
+	err  error
+}
+
+func (r *fakeRows) Next() bool {
+	if r.idx >= len(r.rows) {
+		return false
+	}
+	r.idx++
+	return true
+}
+
+func (r *fakeRows) Scan(dest ...any) error {
+	return r.rows[r.idx-1].Scan(dest...)
+}
+
+func (r *fakeRows) Err() error { return r.err }
+func (r *fakeRows) Close()     {}
+
+func (f *fakePGXDB) queryLocked(sql string, args ...any) (pgx.Rows, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if strings.Contains(sql, "FROM webhook_refund_tombstones") {
+		prov := args[0].(string)
+		candidates := args[1].([]string)
+		var matched []pw.RefundTombstone
+		for _, t := range f.tombstones {
+			if string(t.Provider) != prov {
+				continue
+			}
+			if overlaps(append([]string{t.OrderID}, t.Refs...), candidates) {
+				matched = append(matched, t)
+			}
+		}
+		sort.Slice(matched, func(i, j int) bool { return matched[i].OrderID < matched[j].OrderID })
+		out := &fakeRows{}
+		for _, t := range matched {
+			key := string(t.Provider) + ":" + t.OrderID
+			var pb []byte
+			if raw, ok := f.rawPartials[key]; ok {
+				pb = raw
+			} else {
+				pb, _ = json.Marshal(t.PartialEvents)
+			}
+			out.rows = append(out.rows, fakeRow{values: []any{
+				string(t.Provider), t.OrderID, t.Refs, t.EventID, t.Full, t.RefundedCents,
+				t.TotalCents, t.Currency, t.Reason, t.OccurredAt, t.RecordedAt, pb,
+			}})
+		}
+		return out, nil
+	}
+	return &fakeRows{}, nil
+}
+
 func (f *fakePGXDB) queryRowLocked(sql string, args ...any) pgx.Row {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	switch {
+	case strings.Contains(sql, "SELECT 1 FROM webhook_event_logs") && strings.Contains(sql, "settlement_key"):
+		key := args[0].(string) + ":" + args[1].(string)
+		if _, ok := f.settlements[key]; !ok {
+			return fakeRow{err: pgx.ErrNoRows}
+		}
+		return fakeRow{values: []any{1}}
+
 	case strings.Contains(sql, "FROM webhook_event_logs"):
 		key := args[0].(string) + ":" + args[1].(string)
 		rec, ok := f.events[key]
@@ -800,24 +900,42 @@ func (f *fakePGXDB) queryRowLocked(sql string, args ...any) pgx.Row {
 			rec.ID, string(rec.Provider), rec.EventID, rec.EventType, string(rec.Kind),
 			rec.OrderID, rec.SubscriptionID, string(rec.Status), rec.PayloadHash,
 			rec.Error, rec.Attempts, rec.CreatedAt, rec.UpdatedAt, rec.ProcessedAt,
+			rec.LeaseToken, rec.LeaseExpiresAt,
 		}}
 
 	case strings.Contains(sql, "FROM webhook_refund_tombstones"):
 		prov := args[0].(string)
 		candidates := args[1].([]string)
+		var matched []pw.RefundTombstone
 		for _, t := range f.tombstones {
 			if string(t.Provider) != prov {
 				continue
 			}
 			if overlaps(append([]string{t.OrderID}, t.Refs...), candidates) {
-				pb, _ := json.Marshal(t.PartialEvents)
-				return fakeRow{values: []any{
-					string(t.Provider), t.OrderID, t.Refs, t.EventID, t.Full, t.RefundedCents,
-					t.TotalCents, t.Currency, t.Reason, t.OccurredAt, t.RecordedAt, pb,
-				}}
+				matched = append(matched, t)
 			}
 		}
-		return fakeRow{err: pgx.ErrNoRows}
+		if len(matched) == 0 {
+			return fakeRow{err: pgx.ErrNoRows}
+		}
+		sort.Slice(matched, func(i, j int) bool {
+			if matched[i].Full != matched[j].Full {
+				return matched[i].Full
+			}
+			return matched[i].RecordedAt.After(matched[j].RecordedAt)
+		})
+		t := matched[0]
+		key := string(t.Provider) + ":" + t.OrderID
+		var pb []byte
+		if raw, ok := f.rawPartials[key]; ok {
+			pb = raw
+		} else {
+			pb, _ = json.Marshal(t.PartialEvents)
+		}
+		return fakeRow{values: []any{
+			string(t.Provider), t.OrderID, t.Refs, t.EventID, t.Full, t.RefundedCents,
+			t.TotalCents, t.Currency, t.Reason, t.OccurredAt, t.RecordedAt, pb,
+		}}
 
 	case strings.Contains(sql, "FROM webhook_subscription_states"):
 		key := args[0].(string) + ":" + args[1].(string)
@@ -851,22 +969,45 @@ type fakePGXTx struct {
 	db         *fakePGXDB
 	committed  bool
 	rolledBack bool
+	heldLocks  map[string]struct{}
+	lockOrder  []string
 	ops        []func()
+	pendingEvt map[string]pw.WebhookEventLog
 }
 
-func (tx *fakePGXTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	tx.db.mu.Lock()
-	defer tx.db.mu.Unlock()
-	trimmed := strings.TrimSpace(sql)
-	tx.db.execs = append(tx.db.execs, trimmed)
+func (tx *fakePGXTx) releaseAllLocks() {
+	for i := len(tx.lockOrder) - 1; i >= 0; i-- {
+		tx.db.releaseAdvisoryLock(tx.lockOrder[i])
+	}
+	tx.lockOrder = nil
+	tx.heldLocks = nil
+}
 
+func (tx *fakePGXTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	trimmed := strings.TrimSpace(sql)
 	if trimmed == pw.AdvisoryLockSQL {
-		tx.db.locksAcquired = append(tx.db.locksAcquired, fmt.Sprintf("%v|%v", args[0], args[1]))
+		lockKey := fmt.Sprintf("%v|%v", args[0], args[1])
+		if _, already := tx.heldLocks[lockKey]; !already {
+			if err := tx.db.acquireAdvisoryLock(ctx, lockKey); err != nil {
+				return pgconn.CommandTag{}, err
+			}
+			tx.heldLocks[lockKey] = struct{}{}
+			tx.lockOrder = append(tx.lockOrder, lockKey)
+		}
+		tx.db.mu.Lock()
+		tx.db.execs = append(tx.db.execs, trimmed)
+		tx.db.locksAcquired = append(tx.db.locksAcquired, lockKey)
+		tx.db.mu.Unlock()
 		return pgconn.NewCommandTag("SELECT 1"), nil
 	}
 
+	tx.db.mu.Lock()
+	defer tx.db.mu.Unlock()
+	tx.db.execs = append(tx.db.execs, trimmed)
+
 	switch {
 	case strings.Contains(trimmed, "INSERT INTO webhook_event_logs"):
+		exp := args[11].(time.Time)
 		rec := pw.WebhookEventLog{
 			ID:             args[0].(string),
 			Provider:       pw.Provider(args[1].(string)),
@@ -879,51 +1020,132 @@ func (tx *fakePGXTx) Exec(_ context.Context, sql string, args ...any) (pgconn.Co
 			PayloadHash:    args[8].(string),
 			RawPayload:     args[9].([]byte),
 			Attempts:       1,
-			CreatedAt:      args[10].(time.Time),
-			UpdatedAt:      args[10].(time.Time),
+			LeaseToken:     args[10].(string),
+			LeaseExpiresAt: &exp,
+			CreatedAt:      args[12].(time.Time),
+			UpdatedAt:      args[12].(time.Time),
 		}
 		key := string(rec.Provider) + ":" + rec.EventID
+		// Enforce ON CONFLICT (provider, event_id) DO NOTHING accurately!
+		if _, exists := tx.db.events[key]; exists {
+			return pgconn.NewCommandTag("INSERT 0 0"), nil
+		}
+		if tx.pendingEvt == nil {
+			tx.pendingEvt = make(map[string]pw.WebhookEventLog)
+		}
+		tx.pendingEvt[key] = rec
 		tx.ops = append(tx.ops, func() { tx.db.events[key] = rec })
+		return pgconn.NewCommandTag("INSERT 0 1"), nil
 
 	case strings.Contains(trimmed, "UPDATE webhook_event_logs") && strings.Contains(trimmed, "attempts = attempts + 1"):
 		status := pw.EventStatus(args[0].(string))
 		now := args[1].(time.Time)
-		key := args[2].(string) + ":" + args[3].(string)
-		tx.ops = append(tx.ops, func() {
-			rec := tx.db.events[key]
-			rec.Status = status
-			rec.Error = ""
-			rec.Attempts++
-			rec.UpdatedAt = now
-			tx.db.events[key] = rec
-		})
+		token := args[2].(string)
+		exp := args[3].(time.Time)
+		key := args[4].(string) + ":" + args[5].(string)
+		wantStatus := pw.EventStatus(args[6].(string))
+		rec, exists := tx.db.events[key]
+		if !exists || rec.Status != wantStatus {
+			return pgconn.NewCommandTag("UPDATE 0"), nil
+		}
+		if len(args) > 7 {
+			if rec.LeaseToken != args[7].(string) {
+				return pgconn.NewCommandTag("UPDATE 0"), nil
+			}
+		}
+		rec.Status = status
+		rec.Error = ""
+		rec.Attempts++
+		rec.UpdatedAt = now
+		rec.LeaseToken = token
+		rec.LeaseExpiresAt = &exp
+		if tx.pendingEvt == nil {
+			tx.pendingEvt = make(map[string]pw.WebhookEventLog)
+		}
+		tx.pendingEvt[key] = rec
+		tx.ops = append(tx.ops, func() { tx.db.events[key] = rec })
+		return pgconn.NewCommandTag("UPDATE 1"), nil
 
 	case strings.Contains(trimmed, "UPDATE webhook_event_logs") && strings.Contains(trimmed, "processed_at"):
 		status := pw.EventStatus(args[0].(string))
 		now := args[1].(time.Time)
-		key := args[2].(string) + ":" + args[3].(string)
+		settleKey := args[2].(string)
+		key := args[3].(string) + ":" + args[4].(string)
+		rec, exists := tx.db.events[key]
+		if !exists {
+			if pending, ok := tx.pendingEvt[key]; ok {
+				rec = pending
+				exists = true
+			}
+		}
+		if !exists {
+			return pgconn.NewCommandTag("UPDATE 0"), nil
+		}
+		if len(args) >= 7 {
+			wantStatus := pw.EventStatus(args[5].(string))
+			wantToken := args[6].(string)
+			if rec.Status != wantStatus || rec.LeaseToken != wantToken {
+				return pgconn.NewCommandTag("UPDATE 0"), nil
+			}
+		}
+		rec.Status = status
+		rec.Error = ""
+		rec.UpdatedAt = now
+		rec.LeaseToken = ""
+		rec.LeaseExpiresAt = nil
+		t := now
+		rec.ProcessedAt = &t
+		if tx.pendingEvt == nil {
+			tx.pendingEvt = make(map[string]pw.WebhookEventLog)
+		}
+		tx.pendingEvt[key] = rec
+		prov := args[3].(string)
+		evID := args[4].(string)
 		tx.ops = append(tx.ops, func() {
-			rec := tx.db.events[key]
-			rec.Status = status
-			rec.Error = ""
-			rec.UpdatedAt = now
-			t := now
-			rec.ProcessedAt = &t
 			tx.db.events[key] = rec
+			if settleKey != "" {
+				tx.db.settlements[prov+":"+settleKey] = evID
+			}
 		})
+		return pgconn.NewCommandTag("UPDATE 1"), nil
 
 	case strings.Contains(trimmed, "UPDATE webhook_event_logs") && strings.Contains(trimmed, "error = $2"):
 		status := pw.EventStatus(args[0].(string))
 		errMsg := args[1].(string)
 		now := args[2].(time.Time)
 		key := args[3].(string) + ":" + args[4].(string)
+		rec, exists := tx.db.events[key]
+		if !exists {
+			return pgconn.NewCommandTag("UPDATE 0"), nil
+		}
+		if len(args) >= 7 {
+			wantStatus := pw.EventStatus(args[5].(string))
+			wantToken := args[6].(string)
+			if rec.Status != wantStatus || rec.LeaseToken != wantToken {
+				return pgconn.NewCommandTag("UPDATE 0"), nil
+			}
+		}
+		rec.Status = status
+		rec.Error = errMsg
+		rec.UpdatedAt = now
+		rec.LeaseToken = ""
+		rec.LeaseExpiresAt = nil
+		tx.ops = append(tx.ops, func() { tx.db.events[key] = rec })
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+
+	case strings.Contains(trimmed, "UPDATE webhook_event_logs") && strings.Contains(trimmed, "SET settlement_key"):
+		settleKey := args[0].(string)
+		prov := args[1].(string)
+		evID := args[2].(string)
 		tx.ops = append(tx.ops, func() {
-			rec := tx.db.events[key]
-			rec.Status = status
-			rec.Error = errMsg
-			rec.UpdatedAt = now
-			tx.db.events[key] = rec
+			tx.db.settlements[prov+":"+settleKey] = evID
 		})
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+
+	case strings.Contains(trimmed, "DELETE FROM webhook_refund_tombstones"):
+		key := args[0].(string) + ":" + args[1].(string)
+		tx.ops = append(tx.ops, func() { delete(tx.db.tombstones, key) })
+		return pgconn.NewCommandTag("DELETE 1"), nil
 
 	case strings.Contains(trimmed, "INSERT INTO webhook_refund_tombstones"):
 		var partials []pw.PartialRefundRecord
@@ -944,6 +1166,7 @@ func (tx *fakePGXTx) Exec(_ context.Context, sql string, args ...any) (pgconn.Co
 		}
 		key := string(tomb.Provider) + ":" + tomb.OrderID
 		tx.ops = append(tx.ops, func() { tx.db.tombstones[key] = tomb })
+		return pgconn.NewCommandTag("INSERT 0 1"), nil
 
 	case strings.Contains(trimmed, "INSERT INTO webhook_subscription_states"):
 		rec := pw.SubscriptionRecord{
@@ -962,9 +1185,14 @@ func (tx *fakePGXTx) Exec(_ context.Context, sql string, args ...any) (pgconn.Co
 		}
 		key := string(rec.Provider) + ":" + rec.SubscriptionID
 		tx.ops = append(tx.ops, func() { tx.db.subs[key] = rec })
+		return pgconn.NewCommandTag("INSERT 0 1"), nil
 	}
 
 	return pgconn.NewCommandTag("OK"), nil
+}
+
+func (tx *fakePGXTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return tx.db.queryLocked(sql, args...)
 }
 
 func (tx *fakePGXTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
@@ -972,8 +1200,15 @@ func (tx *fakePGXTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Ro
 }
 
 func (tx *fakePGXTx) Commit(_ context.Context) error {
+	defer tx.releaseAllLocks()
 	tx.db.mu.Lock()
 	defer tx.db.mu.Unlock()
+	if tx.db.commitErr != nil {
+		err := tx.db.commitErr
+		tx.db.commitErr = nil
+		tx.ops = nil
+		return err
+	}
 	for _, op := range tx.ops {
 		op()
 	}
@@ -982,6 +1217,7 @@ func (tx *fakePGXTx) Commit(_ context.Context) error {
 }
 
 func (tx *fakePGXTx) Rollback(_ context.Context) error {
+	defer tx.releaseAllLocks()
 	tx.rolledBack = true
 	tx.ops = nil
 	return nil
@@ -1145,6 +1381,40 @@ func TestPostgresStoreLiveOptional(t *testing.T) {
 	})
 	if err != nil || dup.Outcome != pw.OutcomeDuplicate {
 		t.Fatalf("live duplicate = (%+v, %v)", dup, err)
+	}
+
+	// Concurrent overlapping refund refs across two distinct OrderIDs sharing a ref.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = store.RecordRefundTombstone(ctx, pw.RefundTombstone{
+			Provider: pw.ProviderStripe, OrderID: "live_a", Refs: []string{"live_a", "live_pi_shared"},
+			EventID: "live_ref_a", RefundID: "re_live_a", RefundedCents: 1000, TotalCents: 5000, Currency: "USD",
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = store.RecordRefundTombstone(ctx, pw.RefundTombstone{
+			Provider: pw.ProviderStripe, OrderID: "live_b", Refs: []string{"live_b", "live_pi_shared"},
+			EventID: "live_ref_b", RefundID: "re_live_b", RefundedCents: 1500, TotalCents: 5000, Currency: "USD",
+		})
+	}()
+	wg.Wait()
+	full, tomb, err := store.IsRefunded(ctx, pw.ProviderStripe, "live_pi_shared")
+	if err != nil || full || tomb == nil || tomb.RefundedCents != 2500 || len(tomb.PartialEvents) != 2 {
+		t.Fatalf("live concurrent refund merge = (full=%v, %+v, err=%v)", full, tomb, err)
+	}
+
+	// Cross-namespace ON CONFLICT DO NOTHING classification.
+	storeOtherNS := pw.NewPostgresStore(pool, pw.WithTablePrefix(prefix), pw.WithLockNamespace("other_ns"))
+	acqOther, err := storeOtherNS.Acquire(ctx, &pw.NormalizedEvent{
+		Provider: pw.ProviderPolar, EventID: "live_evt_1", EventType: "order.paid",
+		Kind: pw.KindPurchase, OrderID: "live_ord_1", OccurredAt: time.Now().UTC(),
+		RawPayload: []byte(`{"id":"live_evt_1"}`),
+	})
+	if err != nil || acqOther.Acquired || !acqOther.Duplicate {
+		t.Fatalf("live cross-namespace Acquire = (%+v, %v), want Duplicate", acqOther, err)
 	}
 }
 

@@ -39,8 +39,8 @@ func Normalize(provider Provider, headers http.Header, body []byte) (*Normalized
 
 // NormalizePolar converts a Polar webhook JSON payload into a NormalizedEvent.
 func NormalizePolar(headers http.Header, body []byte) (*NormalizedEvent, error) {
-	var parsed map[string]any
-	if err := json.Unmarshal(body, &parsed); err != nil || parsed == nil {
+	parsed, err := decodeJSONMap(body)
+	if err != nil || parsed == nil {
 		return nil, fmt.Errorf("%w: polar payload is not valid JSON", ErrInvalidPayload)
 	}
 	eventType := readStr(parsed, "type")
@@ -96,17 +96,32 @@ func NormalizePolar(headers http.Header, body []byte) (*NormalizedEvent, error) 
 			}
 		}
 
-		totalAmt, ok := readInt64(data, "total_amount")
-		if !ok {
-			totalAmt, _ = readInt64(data, "amount")
+		totalAmt, ok, err := readInt64Strict(data, "total_amount")
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid polar total_amount: %v", ErrInvalidPayload, err)
 		}
-		refundedAmt, hasRefunded := readInt64(data, "refunded_amount")
-		if kind == KindRefund {
-			if orderStatus == "partially_refunded" || (hasRefunded && totalAmt > 0 && refundedAmt > 0 && refundedAmt < totalAmt) {
-				kind = KindPartialRefund
+		if !ok {
+			totalAmt, _, err = readInt64Strict(data, "amount")
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid polar amount: %v", ErrInvalidPayload, err)
 			}
-			if !hasRefunded {
-				refundedAmt = totalAmt
+		}
+		refundedAmt, hasRefunded, err := readInt64Strict(data, "refunded_amount")
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid polar refunded_amount: %v", ErrInvalidPayload, err)
+		}
+		refundCumulative := false
+		if kind == KindRefund || kind == KindPartialRefund {
+			if hasRefunded {
+				refundCumulative = true
+			}
+			if kind == KindRefund {
+				if orderStatus == "partially_refunded" || (hasRefunded && totalAmt > 0 && refundedAmt > 0 && refundedAmt < totalAmt) {
+					kind = KindPartialRefund
+				}
+				if !hasRefunded {
+					refundedAmt = totalAmt
+				}
 			}
 		}
 
@@ -114,7 +129,18 @@ func NormalizePolar(headers http.Header, body []byte) (*NormalizedEvent, error) 
 		customerID := firstNonEmpty(readStr(data, "customer_id"), readStr(customer, "id"))
 		productID := resolvePolarProductID(data)
 		currency := normCurrency(readStr(data, "currency"))
-		createdAt := firstNonZeroTime(parseAnyTime(data["created_at"]), envTS, time.Now().UTC())
+		var occurredAt time.Time
+		if eventType == "order.refunded" || eventType == "order.updated" {
+			occurredAt = firstNonZeroTime(
+				envTS,
+				parseAnyTime(data["refunded_at"]),
+				parseAnyTime(data["modified_at"]),
+				parseAnyTime(data["created_at"]),
+				time.Now().UTC(),
+			)
+		} else {
+			occurredAt = firstNonZeroTime(envTS, parseAnyTime(data["created_at"]), time.Now().UTC())
+		}
 		modifiedAt := parseAnyTime(data["modified_at"])
 
 		var periodEnd *time.Time
@@ -135,26 +161,27 @@ func NormalizePolar(headers http.Header, body []byte) (*NormalizedEvent, error) 
 		}
 
 		return &NormalizedEvent{
-			Provider:         ProviderPolar,
-			EventID:          eventID,
-			EventType:        eventType,
-			Kind:             kind,
-			OrderID:          orderID,
-			SubscriptionID:   subID,
-			CustomerID:       customerID,
-			CustomerEmail:    email,
-			ProductID:        productID,
-			AmountCents:      totalAmt,
-			RefundedCents:    refundedAmt,
-			Currency:         currency,
-			Status:           orderStatus,
-			IsRecurring:      subID != "",
-			CurrentPeriodEnd: periodEnd,
-			OccurredAt:       createdAt,
-			ModifiedAt:       modifiedAt,
-			PaymentRefs:      uniqueNonEmpty(orderID, readStr(data, "checkout_id")),
-			Metadata:         meta,
-			RawPayload:       cloneBytes(body),
+			Provider:               ProviderPolar,
+			EventID:                eventID,
+			EventType:              eventType,
+			Kind:                   kind,
+			OrderID:                orderID,
+			SubscriptionID:         subID,
+			CustomerID:             customerID,
+			CustomerEmail:          email,
+			ProductID:              productID,
+			AmountCents:            totalAmt,
+			RefundedCents:          refundedAmt,
+			RefundAmountCumulative: refundCumulative,
+			Currency:               currency,
+			Status:                 orderStatus,
+			IsRecurring:            subID != "",
+			CurrentPeriodEnd:       periodEnd,
+			OccurredAt:             occurredAt,
+			ModifiedAt:             modifiedAt,
+			PaymentRefs:            uniqueNonEmpty(orderID, readStr(data, "checkout_id")),
+			Metadata:               meta,
+			RawPayload:             cloneBytes(body),
 		}, nil
 
 	case "subscription.created",
@@ -293,51 +320,77 @@ func resolvePolarProductID(data map[string]any) string {
 
 // NormalizeStripe converts a Stripe Event JSON payload into a NormalizedEvent.
 func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
-	var payload struct {
-		ID      string `json:"id"`
-		Type    string `json:"type"`
-		Created *int64 `json:"created"`
-		Data    struct {
-			Object map[string]any `json:"object"`
-		} `json:"data"`
+	parsed, err := decodeJSONMap(body)
+	if err != nil || parsed == nil {
+		return nil, fmt.Errorf("%w: invalid stripe webhook payload", ErrInvalidPayload)
 	}
-	if err := json.Unmarshal(body, &payload); err != nil || payload.Type == "" || payload.Data.Object == nil {
+	eventType := readStr(parsed, "type")
+	dataWrap := asMap(parsed["data"])
+	obj := asMap(nil)
+	if dataWrap != nil {
+		obj = asMap(dataWrap["object"])
+	}
+	if eventType == "" || obj == nil {
 		return nil, fmt.Errorf("%w: invalid stripe webhook payload", ErrInvalidPayload)
 	}
 
-	obj := payload.Data.Object
-	eventID := strings.TrimSpace(payload.ID)
+	eventID := readStr(parsed, "id")
 	if eventID == "" {
-		eventID = fmt.Sprintf("%s:%s", payload.Type, readStr(obj, "id"))
+		eventID = fmt.Sprintf("%s:%s", eventType, readStr(obj, "id"))
 	}
 	occurredAt := time.Now().UTC()
-	if payload.Created != nil && *payload.Created > 0 {
-		occurredAt = time.Unix(*payload.Created, 0).UTC()
+	if c, ok := readInt64(parsed, "created"); ok && c > 0 {
+		occurredAt = time.Unix(c, 0).UTC()
 	} else if c, ok := readInt64(obj, "created"); ok && c > 0 {
 		occurredAt = time.Unix(c, 0).UTC()
 	}
 
-	switch payload.Type {
+	switch eventType {
 	case "checkout.session.completed", "checkout.session.async_payment_succeeded":
-		mode := readStr(obj, "mode")
+		mode := strings.ToLower(readStr(obj, "mode"))
+		paymentStatus := strings.ToLower(readStr(obj, "payment_status"))
 		isSub := mode == "subscription"
 		sessID := readStr(obj, "id")
 		subID := idOf(obj["subscription"])
 		pi := idOf(obj["payment_intent"])
 		invID := idOf(obj["invoice"])
 		orderID := sessID
-		kind := KindPurchase
-		if isSub {
-			kind = KindSubscriptionCreated
-			if subID != "" {
-				orderID = subID
+		kind := KindIgnored
+		settlementKey := ""
+
+		// Setup sessions never represent payment settlement. For checkout.session.completed,
+		// delayed payment methods arrive with payment_status="unpaid" and settle later via
+		// checkout.session.async_payment_succeeded.
+		settled := false
+		if mode != "setup" {
+			if eventType == "checkout.session.async_payment_succeeded" {
+				settled = true
+			} else if paymentStatus == "" || paymentStatus == "paid" || paymentStatus == "no_payment_required" {
+				settled = true
 			}
 		}
+		if settled {
+			if isSub {
+				kind = KindSubscriptionCreated
+				if subID != "" {
+					orderID = subID
+				}
+			} else {
+				kind = KindPurchase
+			}
+			if sessID != "" {
+				settlementKey = "checkout:" + sessID
+			}
+		}
+
 		email := firstNonEmpty(readStr(obj, "customer_email"), readStr(asMap(obj["customer_details"]), "email"))
-		amt, _ := readInt64(obj, "amount_total")
+		amt, _, err := readInt64Strict(obj, "amount_total")
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid stripe amount_total: %v", ErrInvalidPayload, err)
+		}
 		meta := cloneMetadata(asMap(obj["metadata"]))
 		setMetaIfNonEmpty(meta, "mode", mode)
-		setMetaIfNonEmpty(meta, "payment_status", readStr(obj, "payment_status"))
+		setMetaIfNonEmpty(meta, "payment_status", paymentStatus)
 		setMetaIfNonEmpty(meta, "client_reference_id", readStr(obj, "client_reference_id"))
 		setMetaIfNonEmpty(meta, "payment_intent", pi)
 		setMetaIfNonEmpty(meta, "session_id", sessID)
@@ -345,7 +398,7 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 		return &NormalizedEvent{
 			Provider:       ProviderStripe,
 			EventID:        eventID,
-			EventType:      payload.Type,
+			EventType:      eventType,
 			Kind:           kind,
 			OrderID:        orderID,
 			SubscriptionID: subID,
@@ -353,8 +406,9 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 			CustomerEmail:  email,
 			ProductID:      extractStripeProductID(obj),
 			AmountCents:    amt,
+			SettlementKey:  settlementKey,
 			Currency:       normCurrency(readStr(obj, "currency")),
-			Status:         readStr(obj, "payment_status"),
+			Status:         paymentStatus,
 			IsRecurring:    isSub,
 			OccurredAt:     occurredAt,
 			PaymentRefs:    uniqueNonEmpty(sessID, invID, pi),
@@ -377,7 +431,10 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 			}
 		}
 		productID, periodEnd := extractStripeInvoiceLineInfo(obj)
-		amt, _ := readInt64(obj, "amount_paid")
+		amt, _, err := readInt64Strict(obj, "amount_paid")
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid stripe amount_paid: %v", ErrInvalidPayload, err)
+		}
 		pi := idOf(obj["payment_intent"])
 		ch := idOf(obj["charge"])
 
@@ -389,7 +446,7 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 		return &NormalizedEvent{
 			Provider:         ProviderStripe,
 			EventID:          eventID,
-			EventType:        payload.Type,
+			EventType:        eventType,
 			Kind:             kind,
 			OrderID:          orderID,
 			SubscriptionID:   subID,
@@ -410,11 +467,14 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 	case "invoice.payment_failed":
 		invID := readStr(obj, "id")
 		subID := extractStripeInvoiceSubID(obj)
-		amt, _ := readInt64(obj, "amount_due")
+		amt, _, err := readInt64Strict(obj, "amount_due")
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid stripe amount_due: %v", ErrInvalidPayload, err)
+		}
 		return &NormalizedEvent{
 			Provider:       ProviderStripe,
 			EventID:        eventID,
-			EventType:      payload.Type,
+			EventType:      eventType,
 			Kind:           KindPaymentFailed,
 			OrderID:        invID,
 			SubscriptionID: subID,
@@ -439,17 +499,17 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 		status := strings.ToLower(readStr(obj, "status"))
 		cancelAt, hasCancelAt := readInt64(obj, "cancel_at")
 		cancelAtPeriodEnd := readBool(obj, "cancel_at_period_end") || (hasCancelAt && cancelAt > 0)
-		periodEnd := unixTimePtr(obj["current_period_end"])
+		periodEnd := extractStripeSubscriptionPeriodEnd(obj)
 		var endsAt *time.Time
 		if hasCancelAt && cancelAt > 0 {
 			t := time.Unix(cancelAt, 0).UTC()
 			endsAt = &t
 		} else if cancelAtPeriodEnd {
-			endsAt = periodEnd
+			endsAt = cloneTimePtr(periodEnd)
 		}
 
 		var kind EventKind
-		switch payload.Type {
+		switch eventType {
 		case "customer.subscription.created":
 			kind = KindSubscriptionCreated
 		case "customer.subscription.deleted":
@@ -471,11 +531,8 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 			switch {
 			case status == "canceled":
 				kind = KindSubscriptionCanceled
-			case status == "paused" || asMap(obj["pause_collection"]) != nil:
+			case status == "paused":
 				kind = KindSubscriptionPaused
-				if status == "" {
-					status = "paused"
-				}
 			case cancelAtPeriodEnd:
 				kind = KindSubscriptionCancelScheduled
 			default:
@@ -493,11 +550,15 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 		if periodEnd != nil {
 			meta["current_period_end"] = periodEnd.Format(time.RFC3339)
 		}
+		if pc := asMap(obj["pause_collection"]); pc != nil {
+			meta["pause_collection"] = true
+			setMetaIfNonEmpty(meta, "pause_collection_behavior", readStr(pc, "behavior"))
+		}
 
 		return &NormalizedEvent{
 			Provider:          ProviderStripe,
 			EventID:           eventID,
-			EventType:         payload.Type,
+			EventType:         eventType,
 			Kind:              kind,
 			OrderID:           subID,
 			SubscriptionID:    subID,
@@ -520,8 +581,14 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 		chargeID := readStr(obj, "id")
 		pi := idOf(obj["payment_intent"])
 		invID := idOf(obj["invoice"])
-		totalAmt, _ := readInt64(obj, "amount")
-		refundedAmt, _ := readInt64(obj, "amount_refunded")
+		totalAmt, _, err := readInt64Strict(obj, "amount")
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid stripe charge amount: %v", ErrInvalidPayload, err)
+		}
+		refundedAmt, hasRefunded, err := readInt64Strict(obj, "amount_refunded")
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid stripe charge amount_refunded: %v", ErrInvalidPayload, err)
+		}
 
 		kind := KindRefund
 		if flag, ok := obj["refunded"].(bool); ok && !flag {
@@ -529,7 +596,7 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 		} else if totalAmt > 0 && refundedAmt > 0 && refundedAmt < totalAmt {
 			kind = KindPartialRefund
 		}
-		if refundedAmt == 0 {
+		if !hasRefunded || (kind == KindRefund && refundedAmt == 0) {
 			refundedAmt = totalAmt
 		}
 
@@ -545,28 +612,32 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 		}
 
 		return &NormalizedEvent{
-			Provider:      ProviderStripe,
-			EventID:       eventID,
-			EventType:     payload.Type,
-			Kind:          kind,
-			OrderID:       chargeID,
-			CustomerID:    idOf(obj["customer"]),
-			CustomerEmail: email,
-			AmountCents:   totalAmt,
-			RefundedCents: refundedAmt,
-			Currency:      normCurrency(readStr(obj, "currency")),
-			Status:        "refunded",
-			OccurredAt:    occurredAt,
-			PaymentRefs:   uniqueNonEmpty(chargeID, pi, invID),
-			Metadata:      meta,
-			RawPayload:    cloneBytes(body),
+			Provider:               ProviderStripe,
+			EventID:                eventID,
+			EventType:              eventType,
+			Kind:                   kind,
+			OrderID:                chargeID,
+			CustomerID:             idOf(obj["customer"]),
+			CustomerEmail:          email,
+			AmountCents:            totalAmt,
+			RefundedCents:          refundedAmt,
+			RefundAmountCumulative: true, // Stripe charge.amount_refunded is always a cumulative total.
+			Currency:               normCurrency(readStr(obj, "currency")),
+			Status:                 "refunded",
+			OccurredAt:             occurredAt,
+			PaymentRefs:            uniqueNonEmpty(chargeID, pi, invID),
+			Metadata:               meta,
+			RawPayload:             cloneBytes(body),
 		}, nil
 
 	case "charge.dispute.created", "charge.dispute.updated", "charge.dispute.closed":
 		dispID := readStr(obj, "id")
 		chargeID := idOf(obj["charge"])
 		pi := idOf(obj["payment_intent"])
-		amt, _ := readInt64(obj, "amount")
+		amt, _, err := readInt64Strict(obj, "amount")
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid stripe dispute amount: %v", ErrInvalidPayload, err)
+		}
 		meta := cloneMetadata(asMap(obj["metadata"]))
 		setMetaIfNonEmpty(meta, "dispute_id", dispID)
 		setMetaIfNonEmpty(meta, "reason", readStr(obj, "reason"))
@@ -574,7 +645,7 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 		return &NormalizedEvent{
 			Provider:    ProviderStripe,
 			EventID:     eventID,
-			EventType:   payload.Type,
+			EventType:   eventType,
 			Kind:        KindDispute,
 			OrderID:     firstNonEmpty(chargeID, dispID),
 			AmountCents: amt,
@@ -589,18 +660,24 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 	case "payment_intent.succeeded", "payment_intent.payment_failed":
 		piID := readStr(obj, "id")
 		kind := KindPurchase
-		if payload.Type == "payment_intent.payment_failed" {
+		if eventType == "payment_intent.payment_failed" {
 			kind = KindPaymentFailed
 		}
-		amt, ok := readInt64(obj, "amount_received")
+		amt, ok, err := readInt64Strict(obj, "amount_received")
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid stripe amount_received: %v", ErrInvalidPayload, err)
+		}
 		if !ok || amt == 0 {
-			amt, _ = readInt64(obj, "amount")
+			amt, _, err = readInt64Strict(obj, "amount")
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid stripe amount: %v", ErrInvalidPayload, err)
+			}
 		}
 		objMeta := asMap(obj["metadata"])
 		return &NormalizedEvent{
 			Provider:      ProviderStripe,
 			EventID:       eventID,
-			EventType:     payload.Type,
+			EventType:     eventType,
 			Kind:          kind,
 			OrderID:       piID,
 			CustomerID:    idOf(obj["customer"]),
@@ -619,7 +696,7 @@ func NormalizeStripe(_ http.Header, body []byte) (*NormalizedEvent, error) {
 		return &NormalizedEvent{
 			Provider:   ProviderStripe,
 			EventID:    eventID,
-			EventType:  payload.Type,
+			EventType:  eventType,
 			Kind:       KindIgnored,
 			OccurredAt: occurredAt,
 			RawPayload: cloneBytes(body),
@@ -698,6 +775,36 @@ func extractStripeInvoiceLineInfo(obj map[string]any) (string, *time.Time) {
 	return prodID, periodEnd
 }
 
+// extractStripeSubscriptionPeriodEnd supports both legacy top-level current_period_end
+// and Stripe 2025-03-31 Basil item-level items.data[*].current_period_end.
+// For multi-item subscriptions with differing billing periods, it selects the latest
+// (maximum) item period end so entitlement coverage is not prematurely truncated.
+func extractStripeSubscriptionPeriodEnd(obj map[string]any) *time.Time {
+	if top := unixTimePtr(obj["current_period_end"]); top != nil {
+		return top
+	}
+	items := asMap(obj["items"])
+	if items == nil {
+		return nil
+	}
+	arr, ok := items["data"].([]any)
+	if !ok {
+		return nil
+	}
+	var latest *time.Time
+	for _, rawItem := range arr {
+		item := asMap(rawItem)
+		if item == nil {
+			continue
+		}
+		t := unixTimePtr(item["current_period_end"])
+		if t != nil && (latest == nil || t.After(*latest)) {
+			latest = t
+		}
+	}
+	return latest
+}
+
 func extractStripeSubscriptionItem(obj map[string]any) (string, int64) {
 	items := asMap(obj["items"])
 	if items == nil {
@@ -725,8 +832,8 @@ func extractStripeSubscriptionItem(obj map[string]any) (string, int64) {
 
 // NormalizeLemonSqueezy converts a LemonSqueezy JSON:API webhook into a NormalizedEvent.
 func NormalizeLemonSqueezy(_ http.Header, body []byte) (*NormalizedEvent, error) {
-	var parsed map[string]any
-	if err := json.Unmarshal(body, &parsed); err != nil || parsed == nil {
+	parsed, err := decodeJSONMap(body)
+	if err != nil || parsed == nil {
 		return nil, fmt.Errorf("%w: invalid lemonsqueezy webhook payload", ErrInvalidPayload)
 	}
 	meta := asMap(parsed["meta"])
@@ -821,14 +928,26 @@ func NormalizeLemonSqueezy(_ http.Header, body []byte) (*NormalizedEvent, error)
 		readStringOrNum(attrs, "product_id"),
 		readStringOrNum(attrs, "variant_id"),
 	)
-	amt, ok := readInt64(attrs, "total")
+	amt, ok, err := readInt64Strict(attrs, "total")
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid lemonsqueezy total: %v", ErrInvalidPayload, err)
+	}
 	if !ok {
-		amt, _ = readInt64(attrs, "subtotal")
+		amt, _, err = readInt64Strict(attrs, "subtotal")
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid lemonsqueezy subtotal: %v", ErrInvalidPayload, err)
+		}
 	}
 	var refundedCents int64
+	refundCumulative := false
 	if kind == KindRefund || kind == KindPartialRefund {
-		if r, ok := readInt64(attrs, "refunded_amount"); ok && r > 0 {
+		r, hasRef, err := readInt64Strict(attrs, "refunded_amount")
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid lemonsqueezy refunded_amount: %v", ErrInvalidPayload, err)
+		}
+		if hasRef && r > 0 {
 			refundedCents = r
+			refundCumulative = true
 			if kind == KindRefund && amt > 0 && refundedCents < amt {
 				kind = KindPartialRefund
 			}
@@ -837,7 +956,17 @@ func NormalizeLemonSqueezy(_ http.Header, body []byte) (*NormalizedEvent, error)
 		}
 	}
 
-	occurredAt := firstNonZeroTime(parseAnyTime(attrs["created_at"]), parseAnyTime(attrs["updated_at"]), time.Now().UTC())
+	var occurredAt time.Time
+	if kind == KindRefund || kind == KindPartialRefund || !strings.HasSuffix(eventName, "_created") {
+		occurredAt = firstNonZeroTime(
+			parseAnyTime(attrs["refunded_at"]),
+			parseAnyTime(attrs["updated_at"]),
+			parseAnyTime(attrs["created_at"]),
+			time.Now().UTC(),
+		)
+	} else {
+		occurredAt = firstNonZeroTime(parseAnyTime(attrs["created_at"]), parseAnyTime(attrs["updated_at"]), time.Now().UTC())
+	}
 	modifiedAt := parseAnyTime(updatedAtStr)
 	renewsAt := parseAnyTime(attrs["renews_at"])
 	endsAt := parseAnyTime(attrs["ends_at"])
@@ -862,28 +991,29 @@ func NormalizeLemonSqueezy(_ http.Header, body []byte) (*NormalizedEvent, error)
 	setMetaIfNonEmpty(evMeta, "license_key", readStr(attrs, "license_key"))
 
 	return &NormalizedEvent{
-		Provider:          ProviderLemonSqueezy,
-		EventID:           eventID,
-		EventType:         eventName,
-		Kind:              kind,
-		OrderID:           orderID,
-		SubscriptionID:    subID,
-		CustomerID:        readStringOrNum(attrs, "customer_id"),
-		CustomerEmail:     email,
-		ProductID:         productID,
-		AmountCents:       amt,
-		RefundedCents:     refundedCents,
-		Currency:          normCurrency(readStr(attrs, "currency")),
-		Status:            status,
-		IsRecurring:       strings.Contains(eventName, "subscription"),
-		CancelAtPeriodEnd: cancelledFlag,
-		CurrentPeriodEnd:  renewsAt,
-		EndsAt:            endsAt,
-		OccurredAt:        occurredAt,
-		ModifiedAt:        modifiedAt,
-		PaymentRefs:       uniqueNonEmpty(refs...),
-		Metadata:          evMeta,
-		RawPayload:        cloneBytes(body),
+		Provider:               ProviderLemonSqueezy,
+		EventID:                eventID,
+		EventType:              eventName,
+		Kind:                   kind,
+		OrderID:                orderID,
+		SubscriptionID:         subID,
+		CustomerID:             readStringOrNum(attrs, "customer_id"),
+		CustomerEmail:          email,
+		ProductID:              productID,
+		AmountCents:            amt,
+		RefundedCents:          refundedCents,
+		RefundAmountCumulative: refundCumulative,
+		Currency:               normCurrency(readStr(attrs, "currency")),
+		Status:                 status,
+		IsRecurring:            strings.Contains(eventName, "subscription"),
+		CancelAtPeriodEnd:      cancelledFlag,
+		CurrentPeriodEnd:       renewsAt,
+		EndsAt:                 endsAt,
+		OccurredAt:             occurredAt,
+		ModifiedAt:             modifiedAt,
+		PaymentRefs:            uniqueNonEmpty(refs...),
+		Metadata:               evMeta,
+		RawPayload:             cloneBytes(body),
 	}, nil
 }
 
@@ -921,14 +1051,16 @@ func NormalizePaddleClassicBody(contentType string, body []byte) (*NormalizedEve
 	}
 	fields := url.Values{}
 	if strings.Contains(strings.ToLower(contentType), "application/json") || trimmed[0] == '{' {
-		var rawMap map[string]any
-		if err := json.Unmarshal(trimmed, &rawMap); err != nil {
+		rawMap, err := decodeJSONMap(trimmed)
+		if err != nil {
 			return nil, fmt.Errorf("%w: invalid paddle classic JSON payload", ErrInvalidPayload)
 		}
 		for k, v := range rawMap {
 			switch x := v.(type) {
 			case string:
 				fields.Set(k, x)
+			case json.Number:
+				fields.Set(k, x.String())
 			case float64:
 				fields.Set(k, strconv.FormatFloat(x, 'f', -1, 64))
 			case bool:
@@ -981,15 +1113,36 @@ func NormalizePaddleClassic(fields url.Values) (*NormalizedEvent, error) {
 	nextBill := parseAnyTime(fields.Get("next_bill_date"))
 	cancelEff := parseAnyTime(fields.Get("cancellation_effective_date"))
 
-	amountCents := parseMajorToMinorCents(firstNonEmpty(
-		fields.Get("sale_gross"),
-		fields.Get("gross_refund"),
-		fields.Get("amount"),
-		fields.Get("unit_price"),
-	))
-	var refundedCents int64
+	var (
+		amountCents   int64
+		refundedCents int64
+		err           error
+		kind          EventKind
+	)
+	isRefundAlert := alertName == "payment_refunded" || alertName == "subscription_payment_refunded"
+	if isRefundAlert {
+		// Keep original sale total separate from partial refund amount so a partial refund
+		// without sale_gross never infers TotalCents == RefundedCents and promotes to Full.
+		if rawSale := strings.TrimSpace(fields.Get("sale_gross")); rawSale != "" {
+			amountCents, err = parseMajorToMinorUnits(rawSale, currency)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid paddle classic sale_gross: %v", ErrInvalidPayload, err)
+			}
+		}
+	} else {
+		rawAmt := firstNonEmpty(
+			fields.Get("sale_gross"),
+			fields.Get("amount"),
+			fields.Get("unit_price"),
+		)
+		if rawAmt != "" {
+			amountCents, err = parseMajorToMinorUnits(rawAmt, currency)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid paddle classic amount: %v", ErrInvalidPayload, err)
+			}
+		}
+	}
 
-	var kind EventKind
 	switch alertName {
 	case "payment_succeeded":
 		kind = KindPurchase
@@ -1008,8 +1161,14 @@ func NormalizePaddleClassic(fields url.Values) (*NormalizedEvent, error) {
 		} else {
 			kind = KindRefund
 		}
-		refundedCents = parseMajorToMinorCents(firstNonEmpty(fields.Get("gross_refund"), fields.Get("amount")))
-		if refundedCents == 0 {
+		rawRef := firstNonEmpty(fields.Get("gross_refund"), fields.Get("amount"))
+		if rawRef != "" {
+			refundedCents, err = parseMajorToMinorUnits(rawRef, currency)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid paddle classic gross_refund: %v", ErrInvalidPayload, err)
+			}
+		}
+		if refundedCents == 0 && kind == KindRefund {
 			refundedCents = amountCents
 		}
 	case "subscription_created":
@@ -1075,21 +1234,20 @@ func NormalizePaddleClassic(fields url.Values) (*NormalizedEvent, error) {
 
 // NormalizePaddleBilling converts a Paddle Billing (v2) JSON webhook into a NormalizedEvent.
 func NormalizePaddleBilling(_ http.Header, body []byte) (*NormalizedEvent, error) {
-	var env struct {
-		EventID    string         `json:"event_id"`
-		EventType  string         `json:"event_type"`
-		OccurredAt string         `json:"occurred_at"`
-		Data       map[string]any `json:"data"`
-	}
-	if err := json.Unmarshal(body, &env); err != nil || env.EventType == "" || env.Data == nil {
+	parsed, err := decodeJSONMap(body)
+	if err != nil || parsed == nil {
 		return nil, fmt.Errorf("%w: invalid paddle billing webhook payload", ErrInvalidPayload)
 	}
-	eventID := strings.TrimSpace(env.EventID)
-	if eventID == "" {
-		eventID = fmt.Sprintf("%s:%s", env.EventType, readStr(env.Data, "id"))
+	eventType := readStr(parsed, "event_type")
+	data := asMap(parsed["data"])
+	if eventType == "" || data == nil {
+		return nil, fmt.Errorf("%w: invalid paddle billing webhook payload", ErrInvalidPayload)
 	}
-	data := env.Data
-	occurredAt := firstNonZeroTime(parseAnyTime(env.OccurredAt), parseAnyTime(data["updated_at"]), parseAnyTime(data["created_at"]), time.Now().UTC())
+	eventID := readStr(parsed, "event_id")
+	if eventID == "" {
+		eventID = fmt.Sprintf("%s:%s", eventType, readStr(data, "id"))
+	}
+	occurredAt := firstNonZeroTime(parseAnyTime(parsed["occurred_at"]), parseAnyTime(data["updated_at"]), parseAnyTime(data["created_at"]), time.Now().UTC())
 	modifiedAt := parseAnyTime(data["updated_at"])
 	status := strings.ToLower(readStr(data, "status"))
 	currency := normCurrency(readStr(data, "currency_code"))
@@ -1105,13 +1263,14 @@ func NormalizePaddleBilling(_ http.Header, body []byte) (*NormalizedEvent, error
 		productID         string
 		amountCents       int64
 		refundedCents     int64
+		refundID          string
 		cancelAtPeriodEnd bool
 		periodEnd         *time.Time
 		endsAt            *time.Time
 		refs              []string
 	)
 
-	switch env.EventType {
+	switch eventType {
 	case "transaction.completed", "transaction.paid":
 		orderID = readStr(data, "id")
 		subID = readStr(data, "subscription_id")
@@ -1125,7 +1284,10 @@ func NormalizePaddleBilling(_ http.Header, body []byte) (*NormalizedEvent, error
 			kind = KindPurchase
 		}
 		productID = extractPaddleBillingProductID(data)
-		amountCents = extractPaddleBillingTotalCents(data)
+		amountCents, err = extractPaddleBillingTotalCentsStrict(data)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid paddle billing transaction total: %v", ErrInvalidPayload, err)
+		}
 		refs = uniqueNonEmpty(orderID, readStr(data, "invoice_id"))
 
 	case "transaction.payment_failed":
@@ -1133,7 +1295,10 @@ func NormalizePaddleBilling(_ http.Header, body []byte) (*NormalizedEvent, error
 		subID = readStr(data, "subscription_id")
 		kind = KindPaymentFailed
 		productID = extractPaddleBillingProductID(data)
-		amountCents = extractPaddleBillingTotalCents(data)
+		amountCents, err = extractPaddleBillingTotalCentsStrict(data)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid paddle billing payment_failed total: %v", ErrInvalidPayload, err)
+		}
 		refs = uniqueNonEmpty(orderID, readStr(data, "invoice_id"))
 
 	case "adjustment.created", "adjustment.updated":
@@ -1143,21 +1308,38 @@ func NormalizePaddleBilling(_ http.Header, body []byte) (*NormalizedEvent, error
 		orderID = firstNonEmpty(txnID, adjID)
 		action := strings.ToLower(readStr(data, "action"))
 		adjType := strings.ToLower(readStr(data, "type"))
-		amountCents = extractPaddleBillingTotalCents(data)
+		adjTotal, err := extractPaddleBillingTotalCentsStrict(data)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid paddle billing adjustment total: %v", ErrInvalidPayload, err)
+		}
 		if action == "chargeback" || action == "chargeback_warning" {
 			kind = KindDispute
+			amountCents = adjTotal
 		} else if action == "refund" || action == "credit" {
-			if adjType == "partial" {
-				kind = KindPartialRefund
+			// Only apply financial refunds when the adjustment is approved (or status is absent
+			// in legacy/minimal payloads). Pending, rejected, or reversed adjustments are ignored.
+			if status != "" && status != "approved" {
+				kind = KindIgnored
 			} else {
-				kind = KindRefund
+				refundID = adjID
+				refundedCents = adjTotal
+				if adjType == "partial" {
+					kind = KindPartialRefund
+					// Do NOT set AmountCents (original transaction total) to the partial adjustment
+					// total, or mergeTombstones would erroneously promote partial -> full.
+					amountCents = 0
+				} else {
+					kind = KindRefund
+					amountCents = adjTotal
+				}
 			}
-			refundedCents = amountCents
 		} else {
 			kind = KindIgnored
 		}
 		refs = uniqueNonEmpty(txnID, adjID)
+		setMetaIfNonEmpty(customData, "adjustment_id", adjID)
 		setMetaIfNonEmpty(customData, "adjustment_action", action)
+		setMetaIfNonEmpty(customData, "adjustment_status", status)
 		setMetaIfNonEmpty(customData, "adjustment_reason", readStr(data, "reason"))
 
 	case "subscription.created",
@@ -1183,7 +1365,7 @@ func NormalizePaddleBilling(_ http.Header, body []byte) (*NormalizedEvent, error
 			endsAt = parseAnyTime(data["canceled_at"])
 		}
 
-		switch env.EventType {
+		switch eventType {
 		case "subscription.created", "subscription.activated":
 			kind = KindSubscriptionCreated
 			if status == "" {
@@ -1221,7 +1403,7 @@ func NormalizePaddleBilling(_ http.Header, body []byte) (*NormalizedEvent, error
 	return &NormalizedEvent{
 		Provider:          ProviderPaddleBilling,
 		EventID:           eventID,
-		EventType:         env.EventType,
+		EventType:         eventType,
 		Kind:              kind,
 		OrderID:           orderID,
 		SubscriptionID:    subID,
@@ -1230,9 +1412,10 @@ func NormalizePaddleBilling(_ http.Header, body []byte) (*NormalizedEvent, error
 		ProductID:         productID,
 		AmountCents:       amountCents,
 		RefundedCents:     refundedCents,
+		RefundID:          refundID,
 		Currency:          currency,
 		Status:            status,
-		IsRecurring:       subID != "" || strings.HasPrefix(env.EventType, "subscription."),
+		IsRecurring:       subID != "" || strings.HasPrefix(eventType, "subscription."),
 		CancelAtPeriodEnd: cancelAtPeriodEnd,
 		CurrentPeriodEnd:  periodEnd,
 		EndsAt:            endsAt,
@@ -1267,28 +1450,38 @@ func extractPaddleBillingProductID(data map[string]any) string {
 	return ""
 }
 
-func extractPaddleBillingTotalCents(data map[string]any) int64 {
+func extractPaddleBillingTotalCentsStrict(data map[string]any) (int64, error) {
 	if details := asMap(data["details"]); details != nil {
 		if totals := asMap(details["totals"]); totals != nil {
-			if n := parseMinorInt64(totals["total"]); n != 0 {
-				return n
+			if raw, ok := totals["total"]; ok && raw != nil {
+				return parseMinorInt64Strict(raw)
 			}
-			if n := parseMinorInt64(totals["grand_total"]); n != 0 {
-				return n
+			if raw, ok := totals["grand_total"]; ok && raw != nil {
+				return parseMinorInt64Strict(raw)
 			}
 		}
 	}
 	if totals := asMap(data["totals"]); totals != nil {
-		if n := parseMinorInt64(totals["total"]); n != 0 {
-			return n
+		if raw, ok := totals["total"]; ok && raw != nil {
+			return parseMinorInt64Strict(raw)
 		}
 	}
-	return 0
+	return 0, nil
 }
 
 // =============================================================================
 // Parsing Helpers
 // =============================================================================
+
+func decodeJSONMap(body []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
 
 func asMap(v any) map[string]any {
 	if m, ok := v.(map[string]any); ok {
@@ -1322,8 +1515,12 @@ func readStringOrNum(m map[string]any, key string) string {
 	switch v := m[key].(type) {
 	case string:
 		return strings.TrimSpace(v)
+	case json.Number:
+		return strings.TrimSpace(v.String())
 	case float64:
-		return strconv.FormatInt(int64(v), 10)
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && math.Trunc(v) == v {
+			return strconv.FormatInt(int64(v), 10)
+		}
 	case int64:
 		return strconv.FormatInt(v, 10)
 	case int:
@@ -1333,82 +1530,161 @@ func readStringOrNum(m map[string]any, key string) string {
 }
 
 func readInt64(m map[string]any, key string) (int64, bool) {
-	if m == nil {
+	n, present, err := readInt64Strict(m, key)
+	if err != nil || !present {
 		return 0, false
 	}
-	switch v := m[key].(type) {
-	case float64:
-		return int64(math.Round(v)), true
-	case int64:
-		return v, true
-	case int:
-		return int64(v), true
-	case string:
-		if s := strings.TrimSpace(v); s != "" {
-			if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-				return n, true
-			}
-		}
-	}
-	return 0, false
+	return n, true
 }
 
-func parseMinorInt64(v any) int64 {
+func readInt64Strict(m map[string]any, key string) (int64, bool, error) {
+	if m == nil {
+		return 0, false, nil
+	}
+	raw, exists := m[key]
+	if !exists || raw == nil {
+		return 0, false, nil
+	}
+	if s, ok := raw.(string); ok && strings.TrimSpace(s) == "" {
+		return 0, false, nil
+	}
+	n, err := parseMinorInt64Strict(raw)
+	if err != nil {
+		return 0, true, err
+	}
+	return n, true, nil
+}
+
+func parseMinorInt64Strict(v any) (int64, error) {
 	switch x := v.(type) {
+	case json.Number:
+		s := strings.TrimSpace(x.String())
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid integer number %q: %w", s, err)
+		}
+		return n, nil
 	case string:
-		n, _ := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
-		return n
+		s := strings.TrimSpace(x)
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid integer string %q: %w", s, err)
+		}
+		return n, nil
 	case float64:
-		return int64(math.Round(x))
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x {
+			return 0, fmt.Errorf("non-integer numeric value %v", x)
+		}
+		if x < float64(math.MinInt64) || x >= -float64(math.MinInt64) {
+			return 0, fmt.Errorf("integer overflow for value %v", x)
+		}
+		return int64(x), nil
 	case int64:
-		return x
+		return x, nil
 	case int:
-		return int64(x)
+		return int64(x), nil
+	default:
+		return 0, fmt.Errorf("unsupported integer type %T", v)
 	}
-	return 0
 }
 
-// parseMajorToMinorCents converts a major-unit decimal string (e.g. "14.99") to integer cents (1499).
-func parseMajorToMinorCents(raw string) int64 {
+func currencyMinorUnits(currency string) int {
+	switch strings.ToUpper(strings.TrimSpace(currency)) {
+	case "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "MGA", "PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF":
+		return 0
+	case "BHD", "JOD", "KWD", "OMR", "TND":
+		return 3
+	default:
+		return 2
+	}
+}
+
+// parseMajorToMinorUnits converts an exact major-unit decimal string (e.g. "14.99" USD,
+// "1000" JPY, "1.250" KWD) into integer minor units using checked arithmetic and strict
+// precision validation.
+func parseMajorToMinorUnits(raw, currency string) (int64, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return 0
+		return 0, nil
 	}
 	neg := false
-	if strings.HasPrefix(s, "-") {
+	switch s[0] {
+	case '-':
 		neg = true
-		s = strings.TrimPrefix(s, "-")
+		s = s[1:]
+	case '+':
+		s = s[1:]
+	}
+	if s == "" {
+		return 0, fmt.Errorf("empty monetary amount %q", raw)
+	}
+	if strings.Count(s, ".") > 1 {
+		return 0, fmt.Errorf("malformed monetary amount %q", raw)
 	}
 	parts := strings.SplitN(s, ".", 2)
-	whole, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil {
-		return 0
-	}
-	var frac int64
+	wholeStr := parts[0]
+	fracStr := ""
 	if len(parts) == 2 {
-		f := parts[1]
-		switch len(f) {
-		case 0:
-			frac = 0
-		case 1:
-			n, err := strconv.ParseInt(f, 10, 64)
-			if err != nil {
-				return 0
-			}
-			frac = n * 10
-		default:
-			n, err := strconv.ParseInt(f[:2], 10, 64)
-			if err != nil {
-				return 0
-			}
-			frac = n
+		fracStr = parts[1]
+	}
+	if wholeStr == "" && fracStr == "" {
+		return 0, fmt.Errorf("malformed monetary amount %q", raw)
+	}
+	for _, r := range wholeStr {
+		if r < '0' || r > '9' {
+			return 0, fmt.Errorf("invalid digit in monetary amount %q", raw)
 		}
 	}
-	total := whole*100 + frac
-	if neg {
-		return -total
+	for _, r := range fracStr {
+		if r < '0' || r > '9' {
+			return 0, fmt.Errorf("invalid fractional digit in monetary amount %q", raw)
+		}
 	}
-	return total
+
+	decimals := currencyMinorUnits(currency)
+	if len(fracStr) > decimals {
+		return 0, fmt.Errorf("monetary amount %q exceeds %d minor-unit decimals for %s", raw, decimals, normCurrency(currency))
+	}
+
+	var whole uint64
+	if wholeStr != "" {
+		var err error
+		whole, err = strconv.ParseUint(wholeStr, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("monetary amount overflow %q: %w", raw, err)
+		}
+	}
+
+	var scale uint64 = 1
+	for i := 0; i < decimals; i++ {
+		scale *= 10
+	}
+
+	var frac uint64
+	if fracStr != "" {
+		padded := fracStr + strings.Repeat("0", decimals-len(fracStr))
+		var err error
+		frac, err = strconv.ParseUint(padded, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("monetary fraction overflow %q: %w", raw, err)
+		}
+	}
+
+	var maxMag uint64 = math.MaxInt64
+	if neg {
+		maxMag = math.MaxInt64 + 1
+	}
+	if whole > (maxMag-frac)/scale {
+		return 0, fmt.Errorf("monetary amount %q overflows int64 minor units", raw)
+	}
+	mag := whole*scale + frac
+	if neg {
+		if mag == math.MaxInt64+1 {
+			return math.MinInt64, nil
+		}
+		return -int64(mag), nil
+	}
+	return int64(mag), nil
 }
 
 func idOf(v any) string {
@@ -1478,6 +1754,11 @@ func parseAnyTime(v any) *time.Time {
 				u := parsed.UTC()
 				return &u
 			}
+		}
+	case json.Number:
+		if n, err := t.Int64(); err == nil && n > 0 {
+			u := time.Unix(n, 0).UTC()
+			return &u
 		}
 	case float64:
 		if t > 0 {
